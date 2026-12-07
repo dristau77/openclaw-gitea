@@ -36,6 +36,13 @@ export interface DocsRouteInfo {
 
 const SECTION = /^##\s+agent docs\s*$/im;
 
+/** Total bytes of AGENTS.md read per docs-route refresh (4 readers at a time,
+ *  100 KB max per file). Once spent, the remaining repos are skipped and the
+ *  count is reported by `openclaw gitea doctor`. */
+export const DOCS_SCAN_BUDGET = 2_000_000;
+/** The per-file read cap for AGENTS.md during a docs-route refresh. */
+export const DOCS_PER_FILE = 100_000;
+
 /** The "## Agent docs" section of an AGENTS.md, or null. */
 export function parseAgentDocs(markdown: string): { purpose: string; covers: string[]; path: string } | null {
   const text = markdown.replace(/\r/g, "");
@@ -145,14 +152,21 @@ export function entryPath(template: string, thing: string): string {
 }
 
 export class RouteBook {
-  private cache: { at: number; routes: DocsRouteInfo[]; repos: any[] } | null = null;
+  private cache: { at: number; routes: DocsRouteInfo[]; repos: any[]; skipped: number } | null = null;
+  /** Repos skipped during the last refresh because the scan budget ran out. */
+  skipped = 0;
 
   constructor(
     private cfg: () => GiteaConfig,
     private api: () => GiteaApi,
   ) {}
 
-  /** Config routes, then AGENTS.md routes from trusted repos (cached 10 minutes). */
+  /**
+   * Config routes, then AGENTS.md routes from trusted repos (cached 10 minutes).
+   * Reads run 4 at a time and stop when DOCS_SCAN_BUDGET bytes have been read
+   * in total, so one refresh can't pull megabytes of AGENTS.md files. Repos
+   * left unread are counted in `skipped` for `openclaw gitea doctor` to report.
+   */
   async routes(force = false): Promise<{ routes: DocsRouteInfo[]; repos: any[] }> {
     if (!force && this.cache && Date.now() - this.cache.at < 10 * 60_000) return this.cache;
     const cfg = this.cfg();
@@ -160,16 +174,42 @@ export class RouteBook {
     const repos = (await api.allRepos().catch(() => [] as any[])).filter((r) => !r?.archived).slice(0, 300);
     const found: DocsRouteInfo[] = [];
     const queue = repos.filter((r) => trustedDocsRepo(cfg, String(r?.full_name ?? "")));
+    let budget = DOCS_SCAN_BUDGET;
+    let skippedCount = 0;
     const worker = async () => {
-      for (let r = queue.shift(); r; r = queue.shift()) {
+      let r = queue.shift();
+      while (r) {
+        // Reserve the per-file cap before reading, so parallel workers can't
+        // all pass the check and overshoot the budget together.
+        if (budget < DOCS_PER_FILE) {
+          // This worker stops; it and the rest of the queue stay unread.
+          skippedCount++;
+          break;
+        }
+        budget -= DOCS_PER_FILE;
         const full = String(r.full_name ?? "");
-        if (!full) continue;
-        const { text } = await api.getText(`/repos/${full}/raw/${enc("AGENTS.md")}`, 100_000).catch(() => ({ text: "" }));
+        // A name without a slash can't happen today, but a plain `continue`
+        // here would loop without advancing the queue. Shift before continuing.
+        if (!full) {
+          r = queue.shift();
+          continue;
+        }
+        const { text, truncated } = await api
+          .getText(`/repos/${full}/raw/${enc("AGENTS.md")}`, DOCS_PER_FILE)
+          .catch(() => ({ text: "", truncated: false }));
+        // Refund what the file didn't use, so a repo with a small (or absent)
+        // AGENTS.md doesn't eat the whole per-file reservation. The budget is
+        // a byte budget, not a repo-count budget.
+        budget += DOCS_PER_FILE - Buffer.byteLength(text, "utf8");
         const sec = text ? parseAgentDocs(text) : null;
         if (sec) found.push({ repo: full, purpose: sec.purpose, covers: sec.covers, path: sec.path || cfg.docsPath, source: "agents.md" });
+        r = queue.shift();
       }
     };
-    await Promise.all(Array.from({ length: 8 }, worker));
+    await Promise.all(Array.from({ length: 4 }, worker));
+    // Every repo the scan never reached: those still queued, plus the one each
+    // worker was holding when the budget ran out.
+    this.skipped = skippedCount + queue.length;
     found.sort((a, b) => a.repo.localeCompare(b.repo));
     const configured: DocsRouteInfo[] = cfg.docsRoutes.map((r) => ({
       repo: fullName(cfg, r.repo),
@@ -178,7 +218,7 @@ export class RouteBook {
       path: r.path || cfg.docsPath,
       source: "config" as const,
     }));
-    this.cache = { at: Date.now(), routes: [...configured, ...found], repos };
+    this.cache = { at: Date.now(), routes: [...configured, ...found], repos, skipped: this.skipped };
     return this.cache;
   }
 
@@ -186,15 +226,20 @@ export class RouteBook {
     this.cache = null;
   }
 
-  /** Where a write-up of `thing` goes, or null with candidates (or a conflict) to ask the owner about. */
-  async resolve(thing: string): Promise<{ route: DocsRouteInfo | null; candidates: Array<{ repo: string; about: string }>; conflict: string[] }> {
+  /**
+   * Where a write-up of `thing` goes, or null with candidates (or a conflict)
+   * to ask the owner about. `candidates` are plain repo names: the descriptive
+   * text (AGENTS.md purpose or repo description) is untrusted server content
+   * and is shown to the agent only inside untrusted markers by the tool, never
+   * in the structured result.
+   */
+  async resolve(thing: string): Promise<{ route: DocsRouteInfo | null; candidates: string[]; conflict: string[] }> {
     const cfg = this.cfg();
     const { routes, repos } = await this.routes();
     const { route: hit, conflict } = pickRoute(routes, thing);
     if (hit) return { route: hit, candidates: [], conflict: [] };
     if (conflict.length) {
-      const about = (repo: string) => routes.find((r) => r.repo === repo)?.purpose || "claims it in AGENTS.md";
-      return { route: null, candidates: conflict.map((repo) => ({ repo, about: about(repo) })), conflict };
+      return { route: null, candidates: [...conflict], conflict };
     }
     if (cfg.defaultDocsRepo) {
       const repo = fullName(cfg, cfg.defaultDocsRepo);
@@ -202,13 +247,24 @@ export class RouteBook {
       return { route: { repo, purpose: own?.purpose ?? "", covers: [], path: own?.path || cfg.docsPath, source: "default" }, candidates: [], conflict: [] };
     }
     const candidates = [
-      ...routes.map((r) => ({ repo: r.repo, about: r.purpose || `covers ${r.covers.join(", ")}` })),
+      ...routes.map((r) => r.repo),
       ...repos
         .filter((r) => !routes.some((x) => x.repo === r.full_name))
         .slice(0, 15)
-        .map((r) => ({ repo: String(r.full_name), about: String(r.description || "(no description)") })),
+        .map((r) => String(r.full_name)),
     ];
     return { route: null, candidates, conflict: [] };
+  }
+
+  /** The untrusted descriptive text for a candidate repo: its AGENTS.md
+   *  purpose, or its repo description. Only ever shown inside untrusted
+   *  markers by the tool that renders it. */
+  about(repo: string): string {
+    const cached = this.cache;
+    const route = cached?.routes.find((r) => r.repo === repo);
+    if (route?.purpose) return route.purpose;
+    const visible = cached?.repos.find((r: any) => String(r.full_name) === repo);
+    return String(visible?.description || "(no description)");
   }
 }
 

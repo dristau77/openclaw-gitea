@@ -10,7 +10,10 @@ export class GiteaHttpError extends Error {
     public status: number,
     method: string,
     apiPath: string,
-    detail: string,
+    /** The server's error text, as untrusted data. Empty or omitted for 5xx and
+     *  when no body was read: it is kept short (120 characters) and always
+     *  labelled, so it can't carry instructions into the agent's context. */
+    serverSaid = "",
   ) {
     const hints: Record<number, string> = {
       401: "the token was rejected; rerun \"openclaw gitea setup\" with a valid token",
@@ -20,8 +23,72 @@ export class GiteaHttpError extends Error {
       422: "Gitea rejected the request's contents",
     };
     const hint = hints[status] ? ` Hint: ${hints[status]}.` : "";
-    super(`Gitea returned HTTP ${status} for ${method} ${apiPath}: ${detail}${hint}`);
+    const said =
+      serverSaid && status < 500
+        ? ` server said (untrusted): "${serverSaid.replace(/\s+/g, " ").trim().slice(0, 120)}"`
+        : "";
+    super(`Gitea returned HTTP ${status} for ${method} ${apiPath}.${said}${hint}`);
   }
+}
+
+/** Largest API reply (JSON) this plugin will read, in bytes. A Gitea reply is
+ *  far smaller; the cap exists so a huge or endless reply can't fill memory. */
+export const MAX_JSON_BYTES = 5_000_000;
+/** Largest error body read, in bytes. Error texts are cut to 120 characters. */
+export const MAX_ERROR_BYTES = 4_096;
+
+/**
+ * Read a response body with a hard cap, so the plugin never downloads more
+ * than `maxBytes` — not even when the server sends a 5 MB file for a 200 KB
+ * read, or lies about Content-Length. Counts bytes as fetch hands them back
+ * (already decompressed). Stops at maxBytes + 1 byte to know whether there was
+ * more, cancels the reader and releases it (also on timeout or abort).
+ *
+ * `rejectDeclaredOver` rejects a reply whose Content-Length is over the cap
+ * without reading any of the body. It is used for JSON, where an oversized
+ * reply is useless anyway. It is NOT used for text: a raw file over the cap
+ * still yields its first maxBytes (cut, truncated: true), because Gitea's
+ * raw endpoint always sends Content-Length and rejecting it would return an
+ * empty file instead of the first maxBytes.
+ */
+export async function readCapped(
+  res: Response,
+  maxBytes: number,
+  opts: { rejectDeclaredOver?: boolean } = {},
+): Promise<{ buf: Buffer; truncated: boolean; tooLarge: boolean }> {
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (opts.rejectDeclaredOver && Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    return { buf: Buffer.alloc(0), truncated: true, tooLarge: true };
+  }
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    return { buf, truncated: buf.length > maxBytes, tooLarge: false };
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const buf = Buffer.from(value);
+      if (total + buf.length > maxBytes) {
+        // This chunk crosses the limit: keep only the part that fits, then stop.
+        chunks.push(buf.subarray(0, Math.max(0, maxBytes - total)));
+        truncated = true;
+        break;
+      }
+      total += buf.length;
+      chunks.push(buf);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return { buf: Buffer.concat(chunks), truncated, tooLarge: false };
 }
 
 export function enc(p: string): string {
@@ -60,32 +127,56 @@ export class GiteaApi {
       throw new Error(`Couldn't reach Gitea at ${this.cfg.baseUrl} (${(e as Error).message}). Check the URL and network.`);
     }
     if (!res.ok) {
-      const text = (await res.text().catch(() => "")).slice(0, 300).replace(/\s+/g, " ");
-      throw new GiteaHttpError(res.status, method, apiPath.split("?")[0], text || res.statusText);
+      let text = "";
+      if (res.status < 500) {
+        try {
+          const { buf } = await readCapped(res, MAX_ERROR_BYTES);
+          text = buf.toString("utf8");
+        } catch {
+          /* keep whatever status text we have */
+        }
+      } else {
+        // 5xx bodies are never read, but the connection is still released.
+        await res.body?.cancel().catch(() => {});
+      }
+      // A whitespace-only body counts as no body: fall back to the status text.
+      throw new GiteaHttpError(res.status, method, apiPath.split("?")[0], text.trim() ? text : res.statusText);
     }
     return res;
   }
 
   async get<T = any>(apiPath: string): Promise<T> {
     const res = await this.send("GET", apiPath);
-    return (await res.json()) as T;
+    return (await this.readJson<T>(res)) as T;
   }
 
   async getText(apiPath: string, maxBytes = 200_000): Promise<{ text: string; truncated: boolean }> {
     const res = await this.send("GET", apiPath, undefined, "*/*");
-    const buf = Buffer.from(await res.arrayBuffer());
-    const truncated = buf.length > maxBytes;
+    const { buf, truncated } = await readCapped(res, maxBytes);
     return { text: buf.subarray(0, maxBytes).toString("utf8"), truncated };
   }
 
   async post<T = any>(apiPath: string, body: unknown): Promise<T> {
     const res = await this.send("POST", apiPath, body);
-    return res.status === 204 ? (null as T) : ((await res.json()) as T);
+    return res.status === 204 ? (null as T) : ((await this.readJson<T>(res)) as T);
   }
 
   async patch<T = any>(apiPath: string, body: unknown): Promise<T> {
     const res = await this.send("PATCH", apiPath, body);
-    return res.status === 204 ? (null as T) : ((await res.json()) as T);
+    return res.status === 204 ? (null as T) : ((await this.readJson<T>(res)) as T);
+  }
+
+  /** Parse a JSON reply, refusing anything larger than MAX_JSON_BYTES before
+   *  the rest of the body is downloaded. */
+  private async readJson<T>(res: Response): Promise<T> {
+    const { buf, tooLarge, truncated } = await readCapped(res, MAX_JSON_BYTES, { rejectDeclaredOver: true });
+    if (tooLarge || truncated) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(
+        `Gitea's reply was larger than ${MAX_JSON_BYTES / 1_000_000} MB; nothing was read. Narrow the request (path, ref, limit).`,
+      );
+    }
+    return JSON.parse(buf.toString("utf8")) as T;
   }
 
   /** Server version; no token needed but harmless to send. */

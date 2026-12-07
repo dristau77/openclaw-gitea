@@ -57,7 +57,7 @@ openclaw plugins install openclaw-gitea@latest --accept-capabilities
 #    On older OpenClaw builds, use the clawhub: prefix:
 #    openclaw plugins install clawhub:openclaw-gitea --accept-capabilities
 #    Or install a GitHub release tag directly (each tag includes the built code):
-#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.1 --accept-capabilities
+#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.3 --accept-capabilities
 
 # 2. Set it up once, in a terminal on the gateway host
 openclaw gitea setup
@@ -308,6 +308,11 @@ Cron jobs and heartbeats have nobody to answer an approval card.
   `<<<BEGIN/END UNTRUSTED GITEA CONTENT id=...>>>` markers with a random id
   per call, so content written by anyone with repo access can't fake the end
   of the block or pass itself off as instructions.
+- **Downloads are capped.** A file or diff read stops at 200 KB, an API reply
+  at 5 MB, and a docs-route refresh reads at most 2 MB of AGENTS.md in total
+  (skipped repos are reported by `openclaw gitea doctor`). Repo descriptions,
+  folder listings and AGENTS.md purposes are marked untrusted like all other
+  repo content.
 - **Files stay inside the checkout.** Paths can't leave the repo or touch
   `.git`. Writes refuse symlinks anywhere on the way, in a folder or the file
   itself, and open files without following links. So a link committed to a repo
@@ -366,7 +371,7 @@ can also edit it by hand.
 openclaw plugins update --all
 
 # Update a GitHub install: install the newer tag over the old one
-openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.1 --force --accept-capabilities
+openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.3 --force --accept-capabilities
 
 # Remove
 openclaw plugins uninstall gitea

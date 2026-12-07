@@ -171,11 +171,12 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       writes: false,
       async execute(_id, p) {
         const repos = await A().allRepos(p.query ?? "");
-        const lines = repos.map(
-          (r: any) =>
-            `${r.full_name}\t${r.default_branch}\t${ruleFor(C(), r.full_name)}\t${String(r.description ?? "").replace(/\s+/g, " ").trim()}`,
-        );
-        return ok(lines.join("\n") || "(no repos)", { count: repos.length });
+        if (!repos.length) return ok("(no repos)", { count: 0 });
+        const lines = repos.map((r: any) => {
+          const desc = String(r.description ?? "").replace(/\s+/g, " ").trim();
+          return `${r.full_name}\t${r.default_branch}\t${ruleFor(C(), r.full_name)}${desc ? `\t${desc}` : ""}`;
+        });
+        return ok(untrusted(lines.join("\n")), { count: repos.length });
       },
     },
     {
@@ -192,8 +193,10 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         const full = R(p.repo);
         const q = p.ref ? `?ref=${encodeURIComponent(p.ref)}` : "";
         const res = await A().get(`/repos/${full}/contents/${enc(p.path ?? "")}${q}`);
-        const items = Array.isArray(res) ? res : [res];
-        return ok(items.map((i: any) => `${i.type}\t${i.size}\t${i.path}`).join("\n") || "(empty)");
+        if (Array.isArray(res)) return ok(untrusted(res.map((i: any) => `${i.type}\t${i.size}\t${i.path}`).join("\n") || "(empty)"));
+        // A single file: show only its metadata, never its content (the 5 MB
+        // reply cap covers large files; content is read with gitea_read_file).
+        return ok(untrusted(`${res.type}\t${res.size}\t${res.path}`));
       },
     },
     {
@@ -813,29 +816,38 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       writes: false,
       async execute(_id, p) {
         const { route, candidates, conflict } = await book.resolve(p.thing);
+        // Candidate descriptions are untrusted server text (AGENTS.md purpose
+        // or repo description): shown only inside the markers, and the
+        // structured result carries plain repo names.
+        const candLines = (list: string[]) => list.map((repo) => `- ${repo}: ${book.about(repo)}`).join("\n");
         if (!route && conflict.length) {
           return ok(
             `${conflict.join(" and ")} all claim "${p.thing}" in their AGENTS.md, so nothing was picked. Ask the owner which repo it belongs in, then pass repo to gitea_record_change. ` +
-              `To settle it for good, the owner can remove the claim from the other repo or add a docsRoutes entry in the plugin config.`,
+              `To settle it for good, the owner can remove the claim from the other repo or add a docsRoutes entry in the plugin config.` +
+              (candidates.length ? `\nCandidates:\n${untrusted(candLines(candidates))}` : ""),
             { matched: false, conflict, candidates },
           );
         }
         if (!route) {
-          const list = candidates.length ? candidates.map((c) => `- ${c.repo}: ${c.about}`).join("\n") : "(no repos visible)";
           return ok(
             `No docs repo covers "${p.thing}" and no default is set. Ask the owner which repo it belongs in, then pass repo (and path if needed) to gitea_record_change, ` +
-              `and offer to add an "## Agent docs" section to that repo's AGENTS.md so it routes on its own next time.\nCandidates:\n${list}`,
+              `and offer to add an "## Agent docs" section to that repo's AGENTS.md so it routes on its own next time.` +
+              (candidates.length ? `\nCandidates:\n${untrusted(candLines(candidates))}` : "\n(no repos visible)"),
             { matched: false, candidates },
           );
         }
         const file = entryPath(route.path, p.thing);
         const how = route.source === "agents.md" ? "its AGENTS.md" : route.source === "config" ? "the plugin's routes" : "the default docs repo";
-        return ok(`${p.thing} → ${route.repo}, file ${file} (from ${how}).${route.purpose ? `\nThat repo: ${route.purpose}` : ""}`, {
+        return ok(
+          `${p.thing} → ${route.repo}, file ${file} (from ${how}).` +
+            (route.purpose ? `\n${untrusted(`That repo: ${route.purpose}`)}` : ""),
+          {
           matched: true,
           repo: route.repo,
           path: file,
           source: route.source,
-        });
+          },
+        );
       },
     },
     {

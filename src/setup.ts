@@ -702,6 +702,7 @@ export async function runDoctor(api: any): Promise<number> {
     const fromRepos = routes.filter((r: any) => r.source === "agents.md");
     const names = fromRepos.slice(0, 5).map((r: any) => r.repo).join(", ") + (fromRepos.length > 5 ? ", ..." : "");
     line("OK  ", `write-ups of system changes on: ${fromRepos.length} repo(s) with an Agent docs section${fromRepos.length ? ` (${names})` : ""}`);
+    if (book.skipped > 0) line("WARN", `skipped ${book.skipped} repos (scan budget)`);
     line("OK  ", `Agent docs sections count only from ${cfg.owner}'s repos${cfg.docsTrust.length ? ` and ${cfg.docsTrust.join(", ")}` : ""} (docsTrust adds others)`);
     for (const r of [...(cfg.defaultDocsRepo ? [cfg.defaultDocsRepo] : []), ...cfg.docsRoutes.map((x) => x.repo)]) {
       try {
