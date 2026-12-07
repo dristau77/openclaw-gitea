@@ -37,6 +37,7 @@ import { checkout, checkoutStates, commit, git, push } from "./git.js";
 import { RouteBook, parseAgentDocs } from "./docs.js";
 import { DOCS_ORDERS, type DocsOrder } from "./config.js";
 import { giteaRepoOfDir } from "./offers.js";
+import { readInside, writeInside } from "./guards.js";
 import { guardHosts } from "./shellguard.js";
 import { TOOL_NAMES } from "./tools.js";
 
@@ -442,7 +443,7 @@ export async function runSetup(api: any): Promise<void> {
     console.log(
       "\nWrite-ups of system changes. When the agent changes a server, VM, container, service or network setting,\n" +
         "it offers to record it in a docs repo: one entry per change, one PR per changed thing per day.\n" +
-        "Repos say what they cover in an \"## Agent docs\" section of their AGENTS.md (setup can add one).",
+        "Repos say what they cover in an \"## Agent docs\" section of their AGENTS.md (setup can add one). Only your own account's repos count, plus any listed in docsTrust.",
     );
     for (;;) {
       const m = (await ask("Write-ups of system changes (ask/off)", prev.docsOffer || "ask")).toLowerCase();
@@ -543,13 +544,12 @@ export function agentDocsSection(purpose: string, covers: string, changelog: str
 export async function proposeAgentDocs(cfg: GiteaConfig, gapi: GiteaApi, token: string, repo: string, covers: string): Promise<string> {
   const info = await gapi.repo(repo);
   const co = await checkout(cfg, repo, "agent-docs-section", info.default_branch, "pr-only");
-  const file = path.join(co.dir, "AGENTS.md");
-  const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  const existing = readInside(co.dir, "AGENTS.md")?.toString("utf8") ?? "";
   if (parseAgentDocs(existing)) throw new Error("AGENTS.md already has an Agent docs section on that branch.");
   const purpose = String((info as any).description || "").trim() || "Notes and change logs";
   const section = agentDocsSection(purpose, covers.trim() || "everything", cfg.docsPath);
   const next = existing.trim() ? `${existing.replace(/\s*$/, "")}\n\n${section}` : `# AGENTS.md\n\nInstructions for AI agents working with this repo.\n\n${section}`;
-  fs.writeFileSync(file, next);
+  writeInside(co.dir, "AGENTS.md", next);
   await commit(cfg, co.dir, "AGENTS.md: say where agents write up system changes", ["AGENTS.md"], [token]);
   await push(cfg, co.dir);
   const pr = await gapi.post(`/repos/${repo}/pulls`, {
@@ -678,6 +678,7 @@ export async function runDoctor(api: any): Promise<number> {
     const fromRepos = routes.filter((r: any) => r.source === "agents.md");
     const names = fromRepos.slice(0, 5).map((r: any) => r.repo).join(", ") + (fromRepos.length > 5 ? ", ..." : "");
     line("OK  ", `write-ups of system changes on: ${fromRepos.length} repo(s) with an Agent docs section${fromRepos.length ? ` (${names})` : ""}`);
+    line("OK  ", `Agent docs sections count only from ${cfg.owner}'s repos${cfg.docsTrust.length ? ` and ${cfg.docsTrust.join(", ")}` : ""} (docsTrust adds others)`);
     for (const r of [...(cfg.defaultDocsRepo ? [cfg.defaultDocsRepo] : []), ...cfg.docsRoutes.map((x) => x.repo)]) {
       try {
         await gapi.repo(r.includes("/") ? r : `${cfg.owner}/${r}`);

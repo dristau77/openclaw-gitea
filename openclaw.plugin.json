@@ -2,7 +2,7 @@
   "id": "gitea",
   "name": "Gitea for OpenClaw",
   "description": "Guarded Gitea tools: read repos, branch, commit, push, open PRs and issues, and write up changes to servers and services in the right repo. Never merges or deletes anything on the server. Set up once with `openclaw gitea setup`.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "categories": ["developer-tools"],
   "activation": {
     "onStartup": true
@@ -131,6 +131,11 @@
             "path": { "type": "string" }
           }
         }
+      },
+      "docsTrust": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Repos outside your own account whose AGENTS.md routes count, as owner/repo or owner/*. Your own account's repos always count."
       },
       "docsPath": { "type": "string", "description": "Changelog path; {thing} is replaced by the server or service name" },
       "docsOrder": { "type": "string", "enum": ["newest-first", "oldest-first"] },

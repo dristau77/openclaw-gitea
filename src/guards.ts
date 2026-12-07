@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 
 /** File names that should never be committed. */
@@ -67,8 +68,13 @@ export function scanDiff(diff: string, knownSecrets: string[] = []): SecretFindi
   });
 }
 
-/** Resolve a repo-relative path inside a checkout, refusing escapes and the .git folder. */
-export function safeJoin(root: string, rel: string): string {
+/**
+ * Resolve a repo-relative path inside a checkout. Refuses escapes, the .git folder, and
+ * symlinks anywhere on the way: a link committed to a repo (a folder or the file itself)
+ * could otherwise point a write outside the checkout. allowFinalLink lets git rm / git mv
+ * act on a link itself; the folders above it must still be real.
+ */
+export function safeJoin(root: string, rel: string, opts: { allowFinalLink?: boolean } = {}): string {
   const cleaned = (rel || "").replace(/\\/g, "/").replace(/^\/+/, "");
   if (!cleaned) throw new Error("Give a file path inside the repo, e.g. notes/todo.md");
   const abs = path.resolve(root, cleaned);
@@ -76,8 +82,61 @@ export function safeJoin(root: string, rel: string): string {
   if (relBack.startsWith("..") || path.isAbsolute(relBack)) {
     throw new Error(`Refused: "${rel}" points outside the repo.`);
   }
-  if (relBack.split(path.sep)[0] === ".git") throw new Error("Refused: files under .git can't be written.");
+  if (!relBack) return abs;
+  const parts = relBack.split(path.sep);
+  if (parts[0].toLowerCase() === ".git") throw new Error("Refused: files under .git can't be written.");
+  let cur = root;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (e: any) {
+      if (e?.code === "ENOENT" || e?.code === "ENOTDIR") break;
+      throw e;
+    }
+    const last = i === parts.length - 1;
+    if (st.isSymbolicLink() && !(last && opts.allowFinalLink)) {
+      throw new Error(`Refused: "${rel}" goes through a symlink (${parts.slice(0, i + 1).join("/")}), which could point outside the repo.`);
+    }
+    if (!last && !st.isDirectory()) break;
+  }
   return abs;
+}
+
+const NOFOLLOW = (fs.constants as any).O_NOFOLLOW ?? 0;
+
+/** Write (or append to) a file inside root, creating folders, never following a symlink. */
+export function writeInside(root: string, rel: string, content: string | Buffer, append = false): string {
+  const target = safeJoin(root, rel);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  safeJoin(root, rel); // again, now the folders exist
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (append ? fs.constants.O_APPEND : fs.constants.O_TRUNC) | NOFOLLOW;
+  const fd = fs.openSync(target, flags, 0o644);
+  try {
+    fs.writeFileSync(fd, content);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return target;
+}
+
+/** Read a file inside root without following a symlink; null when it doesn't exist. */
+export function readInside(root: string, rel: string): Buffer | null {
+  const target = safeJoin(root, rel);
+  let fd: number;
+  try {
+    fd = fs.openSync(target, fs.constants.O_RDONLY | NOFOLLOW);
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return null;
+    if (e?.code === "ELOOP") throw new Error(`Refused: "${rel}" is a symlink.`);
+    throw e;
+  }
+  try {
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Branch names the agent may create: prefixed, no odd characters. */

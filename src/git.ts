@@ -19,7 +19,8 @@ export function git(cfg: GiteaConfig, args: string[], cwd?: string, timeoutMs = 
   return new Promise((resolve, reject) => {
     execFile(
       "git",
-      args,
+      // No hooks: a repo's own hooks or a hooksPath setting never run for plugin operations.
+      ["-c", "core.hooksPath=/dev/null", ...args],
       {
         cwd,
         timeout: timeoutMs,

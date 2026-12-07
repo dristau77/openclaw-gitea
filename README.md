@@ -57,7 +57,7 @@ openclaw plugins install openclaw-gitea@latest --accept-capabilities
 #    On older OpenClaw builds, use the clawhub: prefix:
 #    openclaw plugins install clawhub:openclaw-gitea --accept-capabilities
 #    Or install a GitHub release tag directly (each tag includes the built code):
-#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.0 --accept-capabilities
+#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.1 --accept-capabilities
 
 # 2. Set it up once, in a terminal on the gateway host
 openclaw gitea setup
@@ -207,14 +207,25 @@ Each docs repo says what it covers in an `## Agent docs` section of its own
 ```
 
 The plugin looks for a home in this order:
-1. an exact name in a `Covers:` line;
-2. a wildcard in a `Covers:` line;
-3. routes in the plugin config (`docsRoutes`), for repos you'd rather not
-   change;
+1. routes in the plugin config (`docsRoutes`), in the order you list them,
+   exact names before wildcards. Your config always wins;
+2. an exact name in a `Covers:` line;
+3. the most specific wildcard in a `Covers:` line;
 4. the default docs repo.
 
+**Only repos you trust can claim things.** `AGENTS.md` is read only from:
+- repos in your own account (the `owner` from setup);
+- the default docs repo;
+- repos named in `docsRoutes`;
+- repos you list in `docsTrust` (`owner/repo` or `owner/*`).
+
+A repo that your token can merely see, such as one shared with you by someone
+else, can't redirect your write-ups. If two trusted repos claim the same thing
+equally, the plugin doesn't guess: the agent asks you.
+
 If none matches, the agent asks you which repo to use, and offers to add the
-section so it knows next time.
+section so it knows next time. Every write-up names the repo and file it went
+to.
 
 ### One PR per thing per day
 
@@ -284,6 +295,11 @@ Cron jobs and heartbeats have nobody to answer an approval card.
   out or pushed to.
 - **Approval cards** for creating repos, direct pushes and closing others' PRs.
   Automated runs are refused these instead.
+- **Files stay inside the checkout.** Paths can't leave the repo or touch
+  `.git`. Writes refuse symlinks anywhere on the way, in a folder or the file
+  itself, and open files without following links. So a link committed to a repo
+  can't point a write at a file elsewhere on the gateway. The plugin's own git
+  commands run with hooks turned off.
 - **Secrets.** A commit is refused when a file looks like a secret: `.env`,
   private keys, common token formats, or your Gitea token itself.
 - **The token** is read from its file at call time, sent only in the
@@ -322,7 +338,8 @@ can also edit it by hand.
 | `approvalTimeoutMs` | `600000` | How long approval cards wait |
 | `docsOffer` | `ask` | Write-up rule and reminders: `ask` or `off` |
 | `defaultDocsRepo` | `""` | Docs repo used when no route matches; empty means ask |
-| `docsRoutes` | `[]` | e.g. `[{"repo": "team/ops-notes", "covers": ["web-*"], "path": "{thing}/changelog.md"}]` |
+| `docsRoutes` | `[]` | e.g. `[{"repo": "team/ops-notes", "covers": ["web-*"], "path": "{thing}/changelog.md"}]`; these win over `AGENTS.md` |
+| `docsTrust` | `[]` | Repos outside your own account whose `AGENTS.md` routes count, e.g. `["partner/lab-notes", "friends/*"]` |
 | `docsPath` | `{thing}/changelog.md` | Changelog path in the default docs repo |
 | `docsOrder` | `newest-first` | Where new entries go |
 | `changeSignals` | `{change: [], look: []}` | Your own change and look rules (regular expressions) |
@@ -334,7 +351,7 @@ can also edit it by hand.
 openclaw plugins update --all
 
 # Update a GitHub install: install the newer tag over the old one
-openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.0 --force --accept-capabilities
+openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.1 --force --accept-capabilities
 
 # Remove
 openclaw plugins uninstall gitea

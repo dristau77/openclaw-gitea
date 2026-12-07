@@ -5,7 +5,7 @@ import { logAction, todaysActions } from "./actionlog.js";
 import { enc, type GiteaApi } from "./api.js";
 import { type GiteaConfig, checkoutDir, expandHome, fullName, pluginVersion, ruleFor } from "./config.js";
 import { checkout, commit, currentBranch, git, hasCheckout, movePath, push, removePath, syncBranch, unpushedCount } from "./git.js";
-import { safeJoin, secretFileName } from "./guards.js";
+import { readInside, safeJoin, secretFileName, writeInside } from "./guards.js";
 import { repoFromRemote } from "./offers.js";
 import { type RunInfo, UNKNOWN_RUN, footer, trailers } from "./runctx.js";
 import { guardHosts } from "./shellguard.js";
@@ -351,11 +351,8 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       async execute(_id, p) {
         const full = R(p.repo);
         const dir = needCheckout(full);
-        const target = safeJoin(dir, p.path);
         if (Buffer.byteLength(p.content, "utf8") > 1_000_000) throw new Error("Refused: content over 1 MB.");
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        if (p.append) fs.appendFileSync(target, p.content);
-        else fs.writeFileSync(target, p.content);
+        writeInside(dir, p.path, p.content, !!p.append);
         const branch = await currentBranch(C(), dir);
         return ok(`${p.append ? "Appended to" : "Wrote"} ${p.path} on ${branch} (${full}). Not committed yet.`);
       },
@@ -470,7 +467,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         };
         for (const rel of p.paths as string[]) {
           const src = safeJoin(from, rel);
-          if (!fs.existsSync(src)) throw new Error(`${rel} isn't in ${p.from}.`);
+          if (!present(src)) throw new Error(`${rel} isn't in ${p.from}.`);
           visit(src, path.relative(from, src).split(path.sep).join("/"));
         }
         if (refused.length) {
@@ -481,9 +478,9 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         const written: string[] = [];
         for (const f of files) {
           const destRel = prefix ? `${prefix}/${f.rel}` : f.rel;
-          const dest = safeJoin(dir, destRel);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.copyFileSync(f.src, dest);
+          const data = readInside(from, f.rel);
+          if (data === null) throw new Error(`${f.rel} disappeared from ${p.from} while copying.`);
+          writeInside(dir, destRel, data);
           written.push(destRel);
         }
         const branch = await currentBranch(c, dir);
@@ -505,8 +502,8 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         const full = R(p.repo);
         const dir = needCheckout(full);
         await refuseDefault(full, dir);
-        const target = safeJoin(dir, p.path);
-        if (!fs.existsSync(target)) throw new Error(`${p.path} isn't in the checkout of ${full}.`);
+        const target = safeJoin(dir, p.path, { allowFinalLink: true });
+        if (!present(target)) throw new Error(`${p.path} isn't in the checkout of ${full}.`);
         const rel = path.relative(dir, target).split(path.sep).join("/");
         const removed = await removePath(C(), dir, rel);
         return ok(`Removed ${removed.length} file(s) on ${await currentBranch(C(), dir)} (${full}): ${removed.slice(0, 20).join(", ")}. Not committed yet.`, {
@@ -524,10 +521,10 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         const full = R(p.repo);
         const dir = needCheckout(full);
         await refuseDefault(full, dir);
-        const src = safeJoin(dir, p.from);
+        const src = safeJoin(dir, p.from, { allowFinalLink: true });
         const dest = safeJoin(dir, p.to);
-        if (!fs.existsSync(src)) throw new Error(`${p.from} isn't in the checkout of ${full}.`);
-        if (fs.existsSync(dest)) throw new Error(`${p.to} already exists; pick another name.`);
+        if (!present(src)) throw new Error(`${p.from} isn't in the checkout of ${full}.`);
+        if (present(dest)) throw new Error(`${p.to} already exists; pick another name.`);
         const rel = (x: string) => path.relative(dir, x).split(path.sep).join("/");
         await movePath(C(), dir, rel(src), rel(dest));
         return ok(`Moved ${rel(src)} to ${rel(dest)} (${full}). Not committed yet.`);
@@ -677,13 +674,20 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       name: "gitea_docs_route",
       label: "Gitea: where does a write-up go",
       description:
-        "Find the repo and changelog file for a change to a server, VM, container, service or device (the 'thing'). Uses each repo's AGENTS.md \"## Agent docs\" section, the plugin's routes, then the default docs repo. If nothing matches, lists candidate repos: ask the owner which one.",
+        "Find the repo and changelog file for a change to a server, VM, container, service or device (the 'thing'). Uses the plugin's routes, then the \"## Agent docs\" section of AGENTS.md in the owner's own (or trusted) repos, then the default docs repo. If nothing matches, or two repos claim it, lists them: ask the owner which one.",
       parameters: Type.Object({
         thing: Type.String({ description: 'What changed, as you would name it, e.g. "web-01" or "vm-105"' }),
       }),
       writes: false,
       async execute(_id, p) {
-        const { route, candidates } = await book.resolve(p.thing);
+        const { route, candidates, conflict } = await book.resolve(p.thing);
+        if (!route && conflict.length) {
+          return ok(
+            `${conflict.join(" and ")} all claim "${p.thing}" in their AGENTS.md, so nothing was picked. Ask the owner which repo it belongs in, then pass repo to gitea_record_change. ` +
+              `To settle it for good, the owner can remove the claim from the other repo or add a docsRoutes entry in the plugin config.`,
+            { matched: false, conflict, candidates },
+          );
+        }
         if (!route) {
           const list = candidates.length ? candidates.map((c) => `- ${c.repo}: ${c.about}`).join("\n") : "(no repos visible)";
           return ok(
@@ -732,7 +736,10 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
           repoName = R(p.repo);
           template = p.path || c.docsPath;
         } else {
-          const { route } = await book.resolve(p.thing);
+          const { route, conflict } = await book.resolve(p.thing);
+          if (!route && conflict.length) {
+            throw new Error(`${conflict.join(" and ")} all claim "${p.thing}" in their AGENTS.md. Ask the owner which repo, then call again with repo.`);
+          }
           if (!route) throw new Error(`No docs repo covers "${p.thing}" and no default is set. Ask the owner which repo, then call again with repo.`);
           repoName = route.repo;
           template = p.path || route.path;
@@ -746,14 +753,12 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
           .catch(() => []);
         const pick = pickChangelogBranch(c.branchPrefix, slug, date, Array.isArray(prs) ? prs : []);
         const co = await checkout(c, repoName, pick.short, base, "pr-only");
-        const target = safeJoin(co.dir, file);
-        const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
+        const existing = readInside(co.dir, file)?.toString("utf8") ?? null;
         const now = new Date();
         const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
         const recordedBy = `OpenClaw agent \`${run.agentId || "unknown"}\`${run.trigger && !/^(user|manual)$/i.test(run.trigger) ? ` (${run.trigger} run)` : ""}, ${hhmm}, through the gitea plugin`;
         const entry = formatEntry(date, { thing: p.thing, summary: p.summary, what: p.what, why: p.why, approvedBy: p.approvedBy, undo: p.undo, details: p.details, recordedBy });
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, insertEntry(existing, p.thing, entry, c.docsOrder));
+        writeInside(co.dir, file, insertEntry(existing, p.thing, entry, c.docsOrder));
         const summary = p.summary.replace(/\s+/g, " ").trim();
         const cm = await commit(c, co.dir, `${p.thing}: ${summary}`, [file], [env.token()], trailers(run));
         await push(c, co.dir);
@@ -781,6 +786,16 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
     },
   ];
   return tools;
+}
+
+/** True if something (a file, folder or link, even a dangling one) is at the path. */
+function present(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export const TOOL_NAMES = [

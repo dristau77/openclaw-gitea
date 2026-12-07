@@ -93,6 +93,8 @@ export interface GiteaConfig {
   defaultDocsRepo: string;
   /** Routes kept in plugin config. Repos can also carry their own in AGENTS.md ("## Agent docs"). */
   docsRoutes: DocsRoute[];
+  /** Repos outside the owner's account whose AGENTS.md routes count ("owner/repo" or "owner/*"). */
+  docsTrust: string[];
   /** Changelog path in the default docs repo. {thing} is replaced by the thing's name. */
   docsPath: string;
   docsOrder: DocsOrder;
@@ -135,6 +137,7 @@ export function defaults(): GiteaConfig {
     docsOffer: "ask",
     defaultDocsRepo: "",
     docsRoutes: [],
+    docsTrust: [],
     docsPath: "{thing}/changelog.md",
     docsOrder: "newest-first",
     changeSignals: { change: [], look: [] },
@@ -185,6 +188,7 @@ export function parseConfig(raw: unknown): GiteaConfig {
     docsRoutes: (Array.isArray(r.docsRoutes) ? r.docsRoutes : [])
       .filter((x): x is DocsRoute => !!x && typeof x === "object" && typeof (x as DocsRoute).repo === "string")
       .map((x) => ({ repo: x.repo.trim(), covers: strings(x.covers), ...(typeof x.path === "string" && x.path.trim() ? { path: x.path.trim() } : {}) })),
+    docsTrust: strings(r.docsTrust),
     docsPath: typeof r.docsPath === "string" && r.docsPath.trim() ? r.docsPath.trim() : d.docsPath,
     docsOrder: DOCS_ORDERS.includes(r.docsOrder as DocsOrder) ? (r.docsOrder as DocsOrder) : d.docsOrder,
     changeSignals: { change: strings(r.changeSignals?.change), look: strings(r.changeSignals?.look) },

@@ -13,8 +13,15 @@ import { type Finding, thingSlug } from "./changes.js";
  *   - Changelog: {thing}/changelog.md
  *
  * Other agents read AGENTS.md too, so they all route the same way. Owners who don't
- * want that in their repos can keep routes in the plugin config instead. Order:
- * AGENTS.md sections, then config routes, then the default docs repo, then ask.
+ * want that in their repos can keep routes in the plugin config instead.
+ *
+ * Trust: AGENTS.md is read only from repos of the configured owner, repos listed in
+ * docsTrust, the default docs repo and repos named in docsRoutes. Being visible to the
+ * token is not enough, so someone else's repo can't claim your systems.
+ *
+ * Order: config routes (exact, then wildcard, in config order), then AGENTS.md routes
+ * (exact, then the most specific wildcard), then the default docs repo, then ask. When
+ * two AGENTS.md repos claim a thing equally, nothing is picked: the agent asks.
  */
 
 export interface DocsRouteInfo {
@@ -61,14 +68,72 @@ export function globMatch(pattern: string, name: string): boolean {
   return re.test(name.trim().toLowerCase());
 }
 
-/** The best route for a thing: an exact name first, then a wildcard, in the order given. */
-export function matchRoute(routes: DocsRouteInfo[], thing: string): DocsRouteInfo | null {
+function isWild(c: string): boolean {
+  return /[*?]/.test(c) || /^(everything|all)$/i.test(c.trim());
+}
+
+/** How specific a wildcard is: its literal characters. "*" and "everything" are 0. */
+function specificity(c: string): number {
+  return /^(everything|all)$/i.test(c.trim()) ? 0 : c.replace(/[*?]/g, "").length;
+}
+
+export interface RoutePick {
+  route: DocsRouteInfo | null;
+  /** Repos that claim the thing equally in their AGENTS.md; the owner must choose. */
+  conflict: string[];
+}
+
+/**
+ * The route for a thing. Config routes come first and their order decides. Then AGENTS.md
+ * routes: an exact name, else the most specific wildcard; two repos tied there is a conflict.
+ */
+export function pickRoute(routes: DocsRouteInfo[], thing: string): RoutePick {
   const t = thing.trim().toLowerCase();
-  const exact = routes.find((r) => r.covers.some((c) => !/[*?]/.test(c) && !/^(everything|all)$/i.test(c) && c.toLowerCase() === t));
-  if (exact) return exact;
   const slug = thingSlug(thing);
-  const wild = routes.find((r) => r.covers.some((c) => /[*?]/.test(c) || /^(everything|all)$/i.test(c) ? globMatch(c, t) || globMatch(c, slug) : false));
-  return wild ?? null;
+  const tiers: Array<[DocsRouteInfo[], boolean]> = [
+    [routes.filter((r) => r.source === "config"), true],
+    [routes.filter((r) => r.source !== "config"), false],
+  ];
+  const decide = (list: DocsRouteInfo[], ordered: boolean): RoutePick | null => {
+    if (!list.length) return null;
+    const repos = [...new Set(list.map((r) => r.repo.toLowerCase()))];
+    if (ordered || repos.length === 1) return { route: list[0], conflict: [] };
+    return { route: null, conflict: [...new Set(list.map((r) => r.repo))] };
+  };
+  for (const [tier, ordered] of tiers) {
+    const exact = decide(
+      tier.filter((r) => r.covers.some((c) => !isWild(c) && c.trim().toLowerCase() === t)),
+      ordered,
+    );
+    if (exact) return exact;
+    const scored = tier
+      .map((r) => ({ r, s: Math.max(-1, ...r.covers.filter((c) => isWild(c) && (globMatch(c, t) || globMatch(c, slug))).map(specificity)) }))
+      .filter((x) => x.s >= 0);
+    if (scored.length) {
+      const top = ordered ? scored[0].s : Math.max(...scored.map((x) => x.s));
+      const wild = decide(
+        ordered ? [scored[0].r] : scored.filter((x) => x.s === top).map((x) => x.r),
+        ordered,
+      );
+      if (wild) return wild;
+    }
+  }
+  return { route: null, conflict: [] };
+}
+
+/** The route for a thing, or null (none, or a conflict). */
+export function matchRoute(routes: DocsRouteInfo[], thing: string): DocsRouteInfo | null {
+  return pickRoute(routes, thing).route;
+}
+
+/** Whether AGENTS.md routes from this repo are trusted. */
+export function trustedDocsRepo(cfg: GiteaConfig, full: string): boolean {
+  const f = full.trim().toLowerCase();
+  if (!f.includes("/")) return false;
+  if (f.split("/")[0] === cfg.owner.trim().toLowerCase()) return true;
+  if (cfg.defaultDocsRepo && fullName(cfg, cfg.defaultDocsRepo).toLowerCase() === f) return true;
+  if (cfg.docsRoutes.some((r) => fullName(cfg, r.repo).toLowerCase() === f)) return true;
+  return cfg.docsTrust.some((pat) => globMatch(pat.includes("/") ? pat : `${pat}/*`, f));
 }
 
 /** The changelog path for a thing, from a route's template. */
@@ -87,14 +152,14 @@ export class RouteBook {
     private api: () => GiteaApi,
   ) {}
 
-  /** AGENTS.md routes from every repo the account can see (cached 10 minutes), then config routes. */
+  /** Config routes, then AGENTS.md routes from trusted repos (cached 10 minutes). */
   async routes(force = false): Promise<{ routes: DocsRouteInfo[]; repos: any[] }> {
     if (!force && this.cache && Date.now() - this.cache.at < 10 * 60_000) return this.cache;
     const cfg = this.cfg();
     const api = this.api();
     const repos = (await api.allRepos().catch(() => [] as any[])).filter((r) => !r?.archived).slice(0, 300);
     const found: DocsRouteInfo[] = [];
-    const queue = [...repos];
+    const queue = repos.filter((r) => trustedDocsRepo(cfg, String(r?.full_name ?? "")));
     const worker = async () => {
       for (let r = queue.shift(); r; r = queue.shift()) {
         const full = String(r.full_name ?? "");
@@ -106,10 +171,14 @@ export class RouteBook {
     };
     await Promise.all(Array.from({ length: 8 }, worker));
     found.sort((a, b) => a.repo.localeCompare(b.repo));
-    for (const r of cfg.docsRoutes) {
-      found.push({ repo: fullName(cfg, r.repo), purpose: "", covers: r.covers, path: r.path || cfg.docsPath, source: "config" });
-    }
-    this.cache = { at: Date.now(), routes: found, repos };
+    const configured: DocsRouteInfo[] = cfg.docsRoutes.map((r) => ({
+      repo: fullName(cfg, r.repo),
+      purpose: "",
+      covers: r.covers,
+      path: r.path || cfg.docsPath,
+      source: "config" as const,
+    }));
+    this.cache = { at: Date.now(), routes: [...configured, ...found], repos };
     return this.cache;
   }
 
@@ -117,16 +186,20 @@ export class RouteBook {
     this.cache = null;
   }
 
-  /** Where a write-up of `thing` goes, or null with candidates to ask the owner about. */
-  async resolve(thing: string): Promise<{ route: DocsRouteInfo | null; candidates: Array<{ repo: string; about: string }> }> {
+  /** Where a write-up of `thing` goes, or null with candidates (or a conflict) to ask the owner about. */
+  async resolve(thing: string): Promise<{ route: DocsRouteInfo | null; candidates: Array<{ repo: string; about: string }>; conflict: string[] }> {
     const cfg = this.cfg();
     const { routes, repos } = await this.routes();
-    const hit = matchRoute(routes, thing);
-    if (hit) return { route: hit, candidates: [] };
+    const { route: hit, conflict } = pickRoute(routes, thing);
+    if (hit) return { route: hit, candidates: [], conflict: [] };
+    if (conflict.length) {
+      const about = (repo: string) => routes.find((r) => r.repo === repo)?.purpose || "claims it in AGENTS.md";
+      return { route: null, candidates: conflict.map((repo) => ({ repo, about: about(repo) })), conflict };
+    }
     if (cfg.defaultDocsRepo) {
       const repo = fullName(cfg, cfg.defaultDocsRepo);
       const own = routes.find((r) => r.repo.toLowerCase() === repo.toLowerCase() && r.source === "agents.md");
-      return { route: { repo, purpose: own?.purpose ?? "", covers: [], path: own?.path || cfg.docsPath, source: "default" }, candidates: [] };
+      return { route: { repo, purpose: own?.purpose ?? "", covers: [], path: own?.path || cfg.docsPath, source: "default" }, candidates: [], conflict: [] };
     }
     const candidates = [
       ...routes.map((r) => ({ repo: r.repo, about: r.purpose || `covers ${r.covers.join(", ")}` })),
@@ -135,7 +208,7 @@ export class RouteBook {
         .slice(0, 15)
         .map((r) => ({ repo: String(r.full_name), about: String(r.description || "(no description)") })),
     ];
-    return { route: null, candidates };
+    return { route: null, candidates, conflict: [] };
   }
 }
 
