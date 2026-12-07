@@ -52,8 +52,12 @@ own file, so restarts and OpenClaw updates keep them.
 ## Quick start
 
 ```bash
-# 1. Install a release (each tag includes the built code)
-openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.0 --accept-capabilities
+# 1. Install from ClawHub
+openclaw plugins install openclaw-gitea@latest --accept-capabilities
+#    On older OpenClaw builds, use the clawhub: prefix:
+#    openclaw plugins install clawhub:openclaw-gitea --accept-capabilities
+#    Or install a GitHub release tag directly (each tag includes the built code):
+#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.0 --accept-capabilities
 
 # 2. Set it up once, in a terminal on the gateway host
 openclaw gitea setup
@@ -326,7 +330,10 @@ can also edit it by hand.
 ## Updating and removing
 
 ```bash
-# Update: install the newer tag over the old one
+# Update a ClawHub install
+openclaw plugins update --all
+
+# Update a GitHub install: install the newer tag over the old one
 openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.0 --force --accept-capabilities
 
 # Remove
