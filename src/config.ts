@@ -46,6 +46,16 @@ export interface DailyCaps {
   comments: number;
 }
 
+/** Per-call limits for gitea_copy_in. */
+export interface CopyLimits {
+  /** Most files one gitea_copy_in may copy. */
+  files: number;
+  /** Largest single file, in bytes. */
+  fileBytes: number;
+  /** Largest total size of one gitea_copy_in, in bytes. */
+  totalBytes: number;
+}
+
 /** Settings saved by `openclaw gitea setup` under plugins.entries.gitea.config. No secrets here. */
 export interface GiteaConfig {
   /** Gitea web/API base, e.g. https://git.example.com */
@@ -87,6 +97,14 @@ export interface GiteaConfig {
   dailyCaps: DailyCaps;
   /** How long an approval request waits for the owner. */
   approvalTimeoutMs: number;
+  /**
+   * Folders any agent may copy files from with gitea_copy_in, on top of the
+   * calling agent's own workspace and local clones of this server's repos.
+   * A deliberate hand-off spot, e.g. ~/agent-handoff. Default: none.
+   */
+  copyShared: string[];
+  /** Per-call limits for gitea_copy_in. */
+  copyLimits: CopyLimits;
   /** "ask": keep a short rule in every prompt and remind the agent to write up system changes. "off": neither. */
   docsOffer: OfferMode;
   /** "owner/repo" used when no route matches. Empty = ask the owner each time. */
@@ -134,6 +152,8 @@ export function defaults(): GiteaConfig {
     automation: "pr",
     dailyCaps: { prs: 5, issues: 10, comments: 30 },
     approvalTimeoutMs: 10 * 60_000,
+    copyShared: [],
+    copyLimits: { files: 100, fileBytes: 1_000_000, totalBytes: 20_000_000 },
     docsOffer: "ask",
     defaultDocsRepo: "",
     docsRoutes: [],
@@ -151,6 +171,11 @@ function strings(v: unknown): string[] {
 function cap(v: unknown, def: number): number {
   const n = Number(v);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : def;
+}
+
+function posInt(v: unknown, def: number): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : def;
 }
 
 export class NotConfiguredError extends Error {
@@ -183,6 +208,12 @@ export function parseConfig(raw: unknown): GiteaConfig {
       comments: cap(r.dailyCaps?.comments, d.dailyCaps.comments),
     },
     approvalTimeoutMs: Math.min(Math.max(Number(r.approvalTimeoutMs) || d.approvalTimeoutMs, 30_000), 60 * 60_000),
+    copyShared: strings(r.copyShared).map((f) => f.trim()).filter(Boolean),
+    copyLimits: {
+      files: posInt(r.copyLimits?.files, d.copyLimits.files),
+      fileBytes: posInt(r.copyLimits?.fileBytes, d.copyLimits.fileBytes),
+      totalBytes: posInt(r.copyLimits?.totalBytes, d.copyLimits.totalBytes),
+    },
     docsOffer: OFFER_MODES.includes(r.docsOffer as OfferMode) ? (r.docsOffer as OfferMode) : d.docsOffer,
     defaultDocsRepo: typeof r.defaultDocsRepo === "string" ? r.defaultDocsRepo.trim() : "",
     docsRoutes: (Array.isArray(r.docsRoutes) ? r.docsRoutes : [])

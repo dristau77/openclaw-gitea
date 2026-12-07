@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { GiteaApi } from "./api.js";
 import { NotConfiguredError, fullName, parseConfig, readToken, remoteUrl, ruleFor } from "./config.js";
+import { triggerWords } from "./runctx.js";
 
 const base = {
   baseUrl: "https://git.example.com/",
@@ -54,6 +55,15 @@ describe("readToken", () => {
   });
   it("explains a missing file without leaking anything", () => {
     expect(() => readToken(parseConfig({ ...base, tokenFile: path.join(dir, "nope") }))).toThrow(/setup/);
+  });
+});
+
+describe("triggerWords", () => {
+  it("uses 'an' before vowels, so the footer reads 'an event run', not 'a event run'", () => {
+    expect(triggerWords("event")).toBe("an event run");
+    expect(triggerWords("cron")).toBe("a scheduled run");
+    expect(triggerWords("")).toBe("a chat with its owner");
+    expect(triggerWords("weird")).toBe("a weird run");
   });
 });
 

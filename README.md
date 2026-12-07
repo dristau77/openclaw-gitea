@@ -27,7 +27,7 @@ own file, so restarts and OpenClaw updates keep them.
   - creating a repo;
   - pushing straight to a default branch where you allowed that (the card lists
     the commits);
-  - closing a PR the agent didn't open.
+  - closing a PR.
 - **PR offers.** When the agent changes files that belong in a repo and they
   aren't in a PR, it asks you once whether to open one.
 - **Write-ups of system changes.** The plugin notices when the agent *changes*
@@ -262,8 +262,11 @@ changed in the conversation, even when no reminder came.
 A bundled skill teaches the agent when to use each one. A few details:
 
 - `gitea_copy_in` copies files the agent changed elsewhere (its workspace, or a
-  local clone) into the plugin's checkout, so they can go in a PR. It refuses
-  keys, tokens, credential files and databases.
+  local clone, or a folder in `copyShared`) into the plugin's checkout, so they
+  can go in a PR. It refuses keys, tokens, credential files and databases, and
+  enforces `copyLimits` (files, bytes per file, total bytes) per call.
+- `gitea_update_pr` notes every title or body edit on the PR itself (what
+  changed, previous title/body), so an edit can always be undone or audited.
 - `gitea_sync_branch` merges the latest default branch into a PR branch. On a
   conflict it stops, changes nothing and lists the files.
 - `gitea_open_pr` returns the existing PR when the branch already has one, so a
@@ -283,7 +286,7 @@ Cron jobs and heartbeats have nobody to answer an approval card.
 
 - `automation: pr` (the default): they put changes in PRs without asking, and
   record the system changes they made. They never push to a default branch,
-  create repos or close PRs they didn't open. Daily limits per agent
+  create repos or close PRs. Daily limits per agent
   (`dailyCaps`, default 5 PRs, 10 issues and 30 comments) stop a runaway job.
 - `automation: off`: they can read Gitea but not change it.
 
@@ -293,8 +296,18 @@ Cron jobs and heartbeats have nobody to answer an approval card.
   call any `/merge` endpoint.
 - **pr-only by default.** In pr-only repos the default branch can't be checked
   out or pushed to.
-- **Approval cards** for creating repos, direct pushes and closing others' PRs.
+- **Approval cards** for creating repos, direct pushes and closing PRs. Every
+  PR edit (title or body) is noted on the PR itself.
   Automated runs are refused these instead.
+- **Approvals fail closed.** If the check whether an action needs the
+  owner's approval can't be made (Gitea unreachable, bad response, plugin
+  unconfigured), write tools are blocked and nothing is changed. The block
+  reason is shortened and never carries the token.
+- **Untrusted repo content is fenced.** Everything read back from a repo
+  (files, PRs, issues, diffs, log and list output) is wrapped in
+  `<<<BEGIN/END UNTRUSTED GITEA CONTENT id=...>>>` markers with a random id
+  per call, so content written by anyone with repo access can't fake the end
+  of the block or pass itself off as instructions.
 - **Files stay inside the checkout.** Paths can't leave the repo or touch
   `.git`. Writes refuse symlinks anywhere on the way, in a folder or the file
   itself, and open files without following links. So a link committed to a repo
@@ -336,6 +349,8 @@ can also edit it by hand.
 | `offerPrs`, `offerSkipRepos` | `ask`, `[]` | PR offers |
 | `automation`, `dailyCaps` | `pr`, `{prs:5, issues:10, comments:30}` | Automated runs |
 | `approvalTimeoutMs` | `600000` | How long approval cards wait |
+| `copyShared` | `[]` | Folders any agent may copy files from with `gitea_copy_in`, e.g. `["~/agent-handoff"]` |
+| `copyLimits` | `{files:100, fileBytes:1000000, totalBytes:20000000}` | Per-call limits for `gitea_copy_in`: files, bytes per file, total bytes |
 | `docsOffer` | `ask` | Write-up rule and reminders: `ask` or `off` |
 | `defaultDocsRepo` | `""` | Docs repo used when no route matches; empty means ask |
 | `docsRoutes` | `[]` | e.g. `[{"repo": "team/ops-notes", "covers": ["web-*"], "path": "{thing}/changelog.md"}]`; these win over `AGENTS.md` |

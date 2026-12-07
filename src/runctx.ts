@@ -24,7 +24,8 @@ export function isAutomated(run: Pick<RunInfo, "trigger"> | undefined): boolean 
 
 /** Words for the trigger, for footers: "a scheduled run", "a heartbeat run". */
 export function triggerWords(trigger: string): string {
-  switch ((trigger || "user").toLowerCase()) {
+  const t = (trigger || "user").toLowerCase();
+  switch (t) {
     case "user":
     case "manual":
       return "a chat with its owner";
@@ -32,8 +33,10 @@ export function triggerWords(trigger: string): string {
       return "a scheduled run";
     case "heartbeat":
       return "a heartbeat run";
+    case "event":
+      return "an event run";
     default:
-      return `a ${trigger} run`;
+      return `${/^[aeiou]/.test(t) ? "an" : "a"} ${t} run`;
   }
 }
 

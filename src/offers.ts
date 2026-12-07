@@ -198,4 +198,4 @@ export function offerNote(work: PendingWork[], automated: boolean): string {
 export const AUTOMATED_NOTE =
   "[gitea plugin] Automated run: if this job changes files that belong to a repo on the Gitea server, finish by putting them in a PR " +
   "(one per repo for this job) with the gitea_* tools, with a body that says what changed and why. Don't ask anyone first, " +
-  "never push to a default branch, and don't create repos or close PRs you didn't open.";
+  "never push to a default branch, and don't create repos or close PRs.";

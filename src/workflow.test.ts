@@ -48,7 +48,10 @@ function setup(rules: Record<string, "pr-only" | "direct-push"> = {}) {
   });
 
   const calls: Call[] = [];
-  const prs: Record<number, any> = { 7: { number: 7, title: "someone else's", head: { ref: "feature/x" } } };
+  const prs: Record<number, any> = {
+    7: { number: 7, title: "someone else's", head: { ref: "feature/x" } },
+    8: { number: 8, title: "on a prefixed branch", head: { ref: "openclaw/someone-elses" } },
+  };
   const fake: typeof fetch = (async (url: any, init: any) => {
     const p = String(url).replace("https://g.example/api/v1", "");
     const method = init?.method ?? "GET";
@@ -194,7 +197,7 @@ describe("approval rules", () => {
     expect((await decide("gitea_push", { repo: "notes" }, env.cfg, env.api)).kind).toBe("allow");
   });
 
-  it("asks before closing a PR the agent didn't open", async () => {
+  it("asks before closing a PR", async () => {
     const env = setup();
     expect((await decide("gitea_update_pr", { repo: "notes", number: 7, close: true }, env.cfg, env.api)).kind).toBe(
       "approve",
@@ -202,6 +205,12 @@ describe("approval rules", () => {
     expect((await decide("gitea_update_pr", { repo: "notes", number: 7, title: "x" }, env.cfg, env.api)).kind).toBe(
       "allow",
     );
+  });
+
+  it("asks even when the PR's branch carries the agent branch prefix", async () => {
+    const env = setup();
+    const d = await decide("gitea_update_pr", { repo: "notes", number: 8, close: true }, env.cfg, env.api);
+    expect(d.kind).toBe("approve");
   });
 
   it("doesn't touch read tools", async () => {

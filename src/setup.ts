@@ -287,6 +287,25 @@ export async function runSetup(api: any): Promise<void> {
     cfg.branchPrefix = await ask("Prefix for branches the agent creates", prev.branchPrefix || "openclaw/");
     cfg.workdir = await ask("Folder for clones", prev.workdir || defaults().workdir);
 
+    // 6b. Shared hand-off folder for gitea_copy_in (optional).
+    console.log("\ngitea_copy_in copies files from the calling agent's own workspace and local clones of this server's repos.");
+    console.log("A shared hand-off folder lets any agent copy from it, for deliberate agent-to-agent hand-offs.");
+    // Rerunning setup must not silently wipe folders the owner set up: show
+    // the current list and default to keeping it; "-" clears it.
+    const prevShared = (prev.copyShared ?? []).filter(Boolean);
+    const sharedAnswer = await ask(
+      `Shared hand-off folders (comma-separated, '-' for none)${prevShared.length ? ` [${prevShared.join(", ")}]` : ""}`,
+      prevShared.length ? prevShared.join(", ") : "",
+    );
+    if (sharedAnswer.trim() === "-") {
+      cfg.copyShared = [];
+    } else {
+      cfg.copyShared = sharedAnswer.split(",").map((s) => s.trim()).filter(Boolean);
+    }
+    const lim = cfg.copyLimits;
+    const mb = (n: number) => (n >= 1_000_000 ? `${n / 1_000_000} MB` : `${Math.round(n / 1000)} KB`);
+    console.log(`  Copy limits per call: ${lim.files} files, ${mb(lim.fileBytes)} per file, ${mb(lim.totalBytes)} total (copyLimits in config).`);
+
     // 7. Agent access
     const changes: ConfigChange[] = [];
     const full = fullConfig(api);
@@ -318,7 +337,7 @@ export async function runSetup(api: any): Promise<void> {
       } else {
         console.log(
           "  No chat approver is set, so actions that need your approval (pushing to a direct-push repo's default\n" +
-            "  branch, creating a repo, closing a PR the agent didn't open) are refused when asked from a chat.",
+            "  branch, creating a repo, closing a PR) are refused when asked from a chat.",
         );
         if (enabledChannels(full).includes("telegram")) {
           for (;;) {
@@ -406,7 +425,7 @@ export async function runSetup(api: any): Promise<void> {
     }
     console.log(
       "\nAutomated runs (cron jobs, heartbeats) have nobody to ask.  pr = they put their changes in PRs without asking,\n" +
-        "but never push to a default branch, create repos or close PRs they didn't open, within daily limits.\n" +
+        "but never push to a default branch, create repos or close PRs, within daily limits.\n" +
         "off = they can read Gitea but not change it.",
     );
     for (;;) {
@@ -629,6 +648,11 @@ export async function runDoctor(api: any): Promise<number> {
   }
 
   line(/^[^\s@]+@[^\s@]+$/.test(cfg.authorEmail) ? "OK  " : "FAIL", `commit author: ${cfg.authorName} <${cfg.authorEmail}>`);
+
+  line(
+    "OK  ",
+    `copy_in: ${cfg.copyShared.length ? `shared folders ${cfg.copyShared.join(", ")}` : "no shared hand-off folder"}; limits ${cfg.copyLimits.files} files, ${(cfg.copyLimits.fileBytes / 1_000_000).toFixed(cfg.copyLimits.fileBytes < 1_000_000 ? 1 : 0)} MB/file, ${(cfg.copyLimits.totalBytes / 1_000_000).toFixed(0)} MB total`,
+  );
 
   try {
     const wd = expandHome(cfg.workdir);

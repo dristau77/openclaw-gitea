@@ -115,13 +115,15 @@ export async function decide(
     }
     case "gitea_update_pr": {
       if (!params.close) return ALLOW;
+      // Branch names are chosen by callers, so a branchPrefix never proves the
+      // agent opened the PR: every close asks the owner, and automated runs -
+      // which can't get an answer - are refused outright.
+      if (auto) return { kind: "block", reason: `${NOBODY}: automated runs can't close PRs; report it to the owner instead.` };
       const full = fullName(cfg, String(params.repo ?? ""));
       const pr = await api.get(`/repos/${full}/pulls/${Number(params.number)}`);
-      if (String(pr?.head?.ref ?? "").startsWith(cfg.branchPrefix)) return ALLOW;
-      if (auto) return { kind: "block", reason: `${NOBODY}: automated runs can't close PRs they didn't open.` };
       return approve({
         title: `Close PR #${params.number} in ${full}`,
-        description: `The agent wants to close "${String(pr?.title ?? "").slice(0, 200)}" (branch ${pr?.head?.ref}), which it didn't open.`,
+        description: `The agent wants to close "${String(pr?.title ?? "").slice(0, 200)}" (branch ${pr?.head?.ref}).`,
         severity: "warning",
       });
     }
