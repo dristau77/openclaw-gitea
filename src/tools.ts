@@ -1,0 +1,870 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { Type, type TSchema } from "typebox";
+import { logAction, todaysActions } from "./actionlog.js";
+import { enc, type GiteaApi } from "./api.js";
+import { type GiteaConfig, checkoutDir, expandHome, fullName, pluginVersion, ruleFor } from "./config.js";
+import { checkout, commit, currentBranch, git, hasCheckout, movePath, push, removePath, syncBranch, unpushedCount } from "./git.js";
+import { safeJoin, secretFileName } from "./guards.js";
+import { repoFromRemote } from "./offers.js";
+import { type RunInfo, UNKNOWN_RUN, footer, trailers } from "./runctx.js";
+import { guardHosts } from "./shellguard.js";
+import { thingSlug } from "./changes.js";
+import { RouteBook, entryPath, formatEntry, insertEntry, localDate, pickChangelogBranch } from "./docs.js";
+
+export interface ToolEnv {
+  config(): GiteaConfig;
+  api(): GiteaApi;
+  token(): string;
+  /** Agent workspace folders: gitea_copy_in may copy from these. */
+  copyRoots?(): string[];
+  /** Shared docs routes (AGENTS.md sections and config). */
+  routes?: RouteBook;
+}
+
+export interface ToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+}
+
+export interface GiteaTool {
+  name: string;
+  label: string;
+  description: string;
+  parameters: TSchema;
+  /** true when the tool changes something in Gitea or a checkout */
+  writes: boolean;
+  execute: (toolCallId: string, params: any, run?: RunInfo) => Promise<ToolResult>;
+}
+
+const ok = (text: string, details: Record<string, unknown> = {}): ToolResult => ({
+  content: [{ type: "text", text }],
+  details,
+});
+
+/** File names gitea_copy_in never copies, on top of the commit's secret checks. */
+const NO_COPY_NAMES = /(^|\/)(openclaw\.json|auth-profiles\.json|credentials\.json|id_[a-z0-9]+(\.pub)?|known_hosts|authorized_keys)$|\.(sqlite|sqlite3|db|pem|key|p12|pfx|kdbx)$/i;
+const NO_COPY_DIRS = new Set([".git", ".ssh", ".gnupg", "node_modules", ".venv", "__pycache__"]);
+const MAX_COPY_FILES = 200;
+const MAX_FILE_BYTES = 1_000_000;
+
+function within(root: string, p: string): boolean {
+  const rel = path.relative(root, p);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+const Repo = Type.String({ description: 'Repo as "name" (default owner) or "owner/name"' });
+const Num = Type.Integer({ minimum: 1, description: "PR or issue number" });
+const State = Type.Optional(
+  Type.Union([Type.Literal("open"), Type.Literal("closed"), Type.Literal("all")], { description: "default: open" }),
+);
+
+export function buildTools(env: ToolEnv): GiteaTool[] {
+  const C = () => env.config();
+  const A = () => env.api();
+  const R = (repo: string) => fullName(C(), repo);
+  const book = env.routes ?? new RouteBook(C, A);
+  const defaultBranch = async (full: string) => (await A().repo(full)).default_branch;
+  const needCheckout = (full: string) => {
+    if (!hasCheckout(C(), full)) throw new Error(`No checkout of ${full} yet. Run gitea_checkout first.`);
+    return checkoutDir(C(), full);
+  };
+  const refuseDefault = async (full: string, dir: string) => {
+    const base = await defaultBranch(full);
+    if (ruleFor(C(), full) !== "direct-push" && (await currentBranch(C(), dir)) === base) {
+      throw new Error(`Refused: ${full} is pr-only and the checkout is on ${base}. Run gitea_checkout with a work branch first.`);
+    }
+  };
+
+  const tools: GiteaTool[] = [
+    // ---------- read ----------
+    {
+      name: "gitea_status",
+      label: "Gitea: status",
+      description: "Show the plugin's version and setup (server and its version, account, per-repo rules, workdir, rules for automated runs). Never shows the token.",
+      parameters: Type.Object({}),
+      writes: false,
+      async execute() {
+        const c = C();
+        const rules = Object.entries(c.repoRules)
+          .filter(([, r]) => r === "direct-push")
+          .map(([k]) => k);
+        const server = await A()
+          .version()
+          .then((v) => `Gitea ${v}`)
+          .catch((e: Error) => `unreachable (${e.message.slice(0, 120)})`);
+        const today = todaysActions(c);
+        return ok(
+          [
+            `plugin: gitea ${pluginVersion()}`,
+            `server: ${c.baseUrl} (${server})`,
+            `account: ${c.owner}`,
+            `branch prefix: ${c.branchPrefix}`,
+            `workdir: ${c.workdir}`,
+            `direct-push repos: ${rules.length ? rules.join(", ") : "(none; every repo is pr-only)"}`,
+            "never: merge PRs, delete anything, force-push",
+            c.shellGuard === "off"
+              ? "shell guard: off"
+              : `shell guard: ${c.shellGuard} (shell commands that push with git, call this server, run tea or touch the token are ${c.shellGuard === "block" ? "refused" : "sent to the owner for approval"}; use these tools instead)`,
+            `PR offers: ${c.offerPrs === "ask" ? "on (offer the owner a PR for Gitea work that isn't in one)" : "off"}`,
+            c.automation === "pr"
+              ? `automated runs: open PRs without asking; never push default branches, create repos or close others' PRs; per agent per day at most ${c.dailyCaps.prs} PRs, ${c.dailyCaps.issues} issues, ${c.dailyCaps.comments} comments`
+              : "automated runs: may read but not change Gitea",
+            c.docsOffer === "ask"
+              ? `write-ups of system changes: on (one PR per changed thing per day with gitea_record_change; default docs repo ${c.defaultDocsRepo || "none: ask the owner"})`
+              : "write-ups of system changes: reminders off (gitea_record_change still works when asked)",
+            `write actions today: ${today.filter((e) => e.ok).length} (log: ${path.join(c.workdir, "actions.jsonl")})`,
+          ].join("\n"),
+        );
+      },
+    },
+    {
+      name: "gitea_list_repos",
+      label: "Gitea: list repos",
+      description: "List repos the account can see, with default branch and rule (pr-only/direct-push).",
+      parameters: Type.Object({ query: Type.Optional(Type.String({ description: "filter by name" })) }),
+      writes: false,
+      async execute(_id, p) {
+        const repos = await A().allRepos(p.query ?? "");
+        const lines = repos.map(
+          (r: any) =>
+            `${r.full_name}\t${r.default_branch}\t${ruleFor(C(), r.full_name)}\t${String(r.description ?? "").replace(/\s+/g, " ").trim()}`,
+        );
+        return ok(lines.join("\n") || "(no repos)", { count: repos.length });
+      },
+    },
+    {
+      name: "gitea_list_dir",
+      label: "Gitea: list folder",
+      description: "List a folder in a repo (default: root of the default branch).",
+      parameters: Type.Object({
+        repo: Repo,
+        path: Type.Optional(Type.String()),
+        ref: Type.Optional(Type.String({ description: "branch, tag or commit" })),
+      }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const q = p.ref ? `?ref=${encodeURIComponent(p.ref)}` : "";
+        const res = await A().get(`/repos/${full}/contents/${enc(p.path ?? "")}${q}`);
+        const items = Array.isArray(res) ? res : [res];
+        return ok(items.map((i: any) => `${i.type}\t${i.size}\t${i.path}`).join("\n") || "(empty)");
+      },
+    },
+    {
+      name: "gitea_read_file",
+      label: "Gitea: read file",
+      description: "Read a file from a repo (up to 200 KB).",
+      parameters: Type.Object({ repo: Repo, path: Type.String(), ref: Type.Optional(Type.String()) }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const q = p.ref ? `?ref=${encodeURIComponent(p.ref)}` : "";
+        const { text, truncated } = await A().getText(`/repos/${full}/raw/${enc(p.path)}${q}`);
+        return ok(truncated ? `${text}\n\n[truncated at 200 KB]` : text, { truncated });
+      },
+    },
+    {
+      name: "gitea_log",
+      label: "Gitea: commit log",
+      description: "Recent commits on a branch (default: default branch).",
+      parameters: Type.Object({
+        repo: Repo,
+        ref: Type.Optional(Type.String()),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+      }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const sha = p.ref ? `&sha=${encodeURIComponent(p.ref)}` : "";
+        const res = await A().get(
+          `/repos/${full}/commits?limit=${p.limit ?? 10}${sha}&stat=false&verification=false&files=false`,
+        );
+        return ok(
+          res
+            .map(
+              (c: any) =>
+                `${c.sha.slice(0, 8)}  ${String(c.commit.author.date).slice(0, 10)}  ${c.commit.author.name}  ${String(c.commit.message).split("\n")[0]}`,
+            )
+            .join("\n") || "(no commits)",
+        );
+      },
+    },
+    {
+      name: "gitea_list_branches",
+      label: "Gitea: list branches",
+      description: "List a repo's branches.",
+      parameters: Type.Object({ repo: Repo }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const res = await A().get(`/repos/${full}/branches?limit=50`);
+        return ok(res.map((b: any) => `${b.name}\t${String(b.commit.id).slice(0, 8)}${b.protected ? "\tprotected" : ""}`).join("\n"));
+      },
+    },
+    {
+      name: "gitea_list_prs",
+      label: "Gitea: list pull requests",
+      description: "List pull requests in a repo.",
+      parameters: Type.Object({ repo: Repo, state: State }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const res = await A().get(`/repos/${full}/pulls?state=${p.state ?? "open"}&limit=50`);
+        return ok(
+          res.map((x: any) => `#${x.number}\t${x.merged ? "merged" : x.state}\t${x.head.ref} -> ${x.base.ref}\t${x.title}`).join("\n") ||
+            "(none)",
+        );
+      },
+    },
+    {
+      name: "gitea_view_pr",
+      label: "Gitea: view pull request",
+      description: "Show one pull request: title, state, body, changed files, comments and reviews (with their line comments).",
+      parameters: Type.Object({ repo: Repo, number: Num }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const pr = await A().get(`/repos/${full}/pulls/${p.number}`);
+        const files = await A()
+          .get(`/repos/${full}/pulls/${p.number}/files?limit=100`)
+          .catch(() => []);
+        const comments = await A().get(`/repos/${full}/issues/${p.number}/comments`);
+        const reviews: any[] = await A()
+          .get(`/repos/${full}/pulls/${p.number}/reviews`)
+          .catch(() => []);
+        const reviewLines: string[] = [];
+        for (const r of reviews) {
+          if (r.state === "PENDING") continue;
+          reviewLines.push(`  [${String(r.submitted_at ?? "").slice(0, 16)}] ${r.user?.login ?? "?"} ${r.state}${r.stale ? " (stale)" : ""}${r.body ? `: ${r.body}` : ""}`);
+          if (Number(r.comments_count) > 0) {
+            const rc: any[] = await A()
+              .get(`/repos/${full}/pulls/${p.number}/reviews/${r.id}/comments`)
+              .catch(() => []);
+            for (const c of rc) {
+              const line = c.position || c.original_position || c.line || "";
+              reviewLines.push(`    ${c.path}${line ? `:${line}` : ""}${c.resolver ? " (resolved)" : ""}: ${c.body}`);
+            }
+          }
+        }
+        const out = [
+          `#${pr.number} ${pr.title}`,
+          `state: ${pr.merged ? "merged" : pr.state}   ${pr.head.ref} -> ${pr.base.ref}   by ${pr.user?.login}`,
+          `link: ${pr.html_url}`,
+          "",
+          pr.body || "(no description)",
+          "",
+          `files (${files.length}):`,
+          ...files.map((f: any) => `  ${f.status}\t+${f.additions} -${f.deletions}\t${f.filename}`),
+          "",
+          `comments (${comments.length}):`,
+          ...comments.map((c: any) => `  [${String(c.created_at).slice(0, 16)}] ${c.user?.login}: ${c.body}`),
+          "",
+          `reviews (${reviewLines.length ? reviews.filter((r) => r.state !== "PENDING").length : 0}):`,
+          ...reviewLines,
+        ];
+        return ok(out.join("\n"), { url: pr.html_url });
+      },
+    },
+    {
+      name: "gitea_pr_diff",
+      label: "Gitea: pull request diff",
+      description: "The unified diff of a pull request (up to 200 KB).",
+      parameters: Type.Object({ repo: Repo, number: Num }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const { text, truncated } = await A().getText(`/repos/${full}/pulls/${p.number}.diff`);
+        return ok(truncated ? `${text}\n\n[truncated at 200 KB]` : text, { truncated });
+      },
+    },
+    {
+      name: "gitea_list_issues",
+      label: "Gitea: list issues",
+      description: "List issues in a repo (not pull requests).",
+      parameters: Type.Object({ repo: Repo, state: State }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const res = await A().get(`/repos/${full}/issues?type=issues&state=${p.state ?? "open"}&limit=50`);
+        return ok(res.map((i: any) => `#${i.number}\t${i.state}\t${i.title}`).join("\n") || "(none)");
+      },
+    },
+    {
+      name: "gitea_view_issue",
+      label: "Gitea: view issue",
+      description: "Show one issue with its comments.",
+      parameters: Type.Object({ repo: Repo, number: Num }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const i = await A().get(`/repos/${full}/issues/${p.number}`);
+        const comments = await A().get(`/repos/${full}/issues/${p.number}/comments`);
+        return ok(
+          [
+            `#${i.number} ${i.title}  (${i.state}, by ${i.user?.login})`,
+            `link: ${i.html_url}`,
+            "",
+            i.body || "(no description)",
+            "",
+            `comments (${comments.length}):`,
+            ...comments.map((c: any) => `  [${String(c.created_at).slice(0, 16)}] ${c.user?.login}: ${c.body}`),
+          ].join("\n"),
+          { url: i.html_url },
+        );
+      },
+    },
+
+    // ---------- write: local checkout ----------
+    {
+      name: "gitea_checkout",
+      label: "Gitea: check out a branch",
+      description:
+        "Clone (or update) a repo and switch to a working branch. New branches start from the latest default branch and get the configured prefix. In pr-only repos the default branch can't be used. Returns the local folder.",
+      parameters: Type.Object({
+        repo: Repo,
+        branch: Type.String({ description: 'Short name for the change, e.g. "add-backup-notes"' }),
+      }),
+      writes: true,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const base = await defaultBranch(full);
+        const r = await checkout(C(), full, p.branch, base, ruleFor(C(), full));
+        return ok(
+          `${r.created ? "Created" : "On"} branch ${r.branch} in ${full} (base ${r.base}).\nLocal folder: ${r.dir}`,
+          { ...r },
+        );
+      },
+    },
+    {
+      name: "gitea_write_file",
+      label: "Gitea: write file",
+      description:
+        "Create or overwrite a file in the repo's checkout (run gitea_checkout first). Set append=true to add to the end. Nothing is sent to Gitea until gitea_commit and gitea_push.",
+      parameters: Type.Object({
+        repo: Repo,
+        path: Type.String({ description: "path inside the repo, e.g. notes/todo.md" }),
+        content: Type.String(),
+        append: Type.Optional(Type.Boolean()),
+      }),
+      writes: true,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        const target = safeJoin(dir, p.path);
+        if (Buffer.byteLength(p.content, "utf8") > 1_000_000) throw new Error("Refused: content over 1 MB.");
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        if (p.append) fs.appendFileSync(target, p.content);
+        else fs.writeFileSync(target, p.content);
+        const branch = await currentBranch(C(), dir);
+        return ok(`${p.append ? "Appended to" : "Wrote"} ${p.path} on ${branch} (${full}). Not committed yet.`);
+      },
+    },
+    {
+      name: "gitea_commit",
+      label: "Gitea: commit",
+      description:
+        "Commit changes in the checkout. Give paths to commit only those files; omit to commit every change. Refuses files that look like secrets. The commit gets trailers naming the agent and what started the run.",
+      parameters: Type.Object({
+        repo: Repo,
+        message: Type.String({ description: "what changed and why" }),
+        paths: Type.Optional(Type.Array(Type.String())),
+      }),
+      writes: true,
+      async execute(_id, p, run = UNKNOWN_RUN) {
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        const branch = await currentBranch(C(), dir);
+        const r = await commit(C(), dir, p.message, p.paths, [env.token()], trailers(run));
+        return ok(`Committed ${r.sha.slice(0, 8)} on ${branch} (${r.files.length} file(s)): ${r.files.join(", ")}. Not pushed yet.`, {
+          sha: r.sha,
+          branch,
+          files: r.files,
+        });
+      },
+    },
+    {
+      name: "gitea_push",
+      label: "Gitea: push",
+      description:
+        "Push the checkout's current branch to Gitea. Never force-pushes. Pushing to the default branch is refused in pr-only repos and needs the owner's approval in direct-push repos.",
+      parameters: Type.Object({ repo: Repo }),
+      writes: true,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        const base = await defaultBranch(full);
+        const branch = await currentBranch(C(), dir);
+        if (branch === base && ruleFor(C(), full) !== "direct-push") {
+          throw new Error(`Refused: ${full} is pr-only; ${base} only changes through a merged PR.`);
+        }
+        const r = await push(C(), dir);
+        const repo = await A().repo(full);
+        return ok(`Pushed ${r.branch} to ${full}.\n${repo.html_url}/src/branch/${enc(r.branch)}`, { branch: r.branch });
+      },
+    },
+
+    {
+      name: "gitea_copy_in",
+      label: "Gitea: copy files into the checkout",
+      description:
+        "Copy files the agent changed in place (e.g. in its own workspace, or in another local clone of the repo) into the plugin's checkout of the repo, on its current branch, so they can be committed and put in a PR. `from` is the local folder; `paths` are files or folders inside it; `to` is an optional folder inside the repo (default: the same paths). Refuses tokens, keys and secret-looking files.",
+      parameters: Type.Object({
+        repo: Repo,
+        from: Type.String({ description: "local folder the files are in, e.g. the agent workspace or a clone" }),
+        paths: Type.Array(Type.String(), { minItems: 1, description: "files or folders relative to `from`" }),
+        to: Type.Optional(Type.String({ description: "folder inside the repo to copy into (default: repo root)" })),
+      }),
+      writes: true,
+      async execute(_id, p) {
+        const c = C();
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        const from = fs.realpathSync(path.resolve(expandHome(String(p.from))));
+        const work = path.resolve(expandHome(c.workdir));
+        if (within(work, from)) throw new Error("Refused: that folder is inside the plugin's own checkouts. Use gitea_write_file or gitea_move_file there.");
+        const roots = (env.copyRoots?.() ?? []).map((r) => {
+          try {
+            return fs.realpathSync(path.resolve(expandHome(r)));
+          } catch {
+            return path.resolve(expandHome(r));
+          }
+        });
+        let allowed = roots.some((r) => within(r, from));
+        if (!allowed) {
+          const remotes = await git(c, ["remote", "-v"], from, 5000).then((r) => r.stdout).catch(() => "");
+          allowed = remotes.split("\n").some((l) => repoFromRemote(l.split(/\s+/)[1] ?? "", guardHosts(c)) !== null);
+        }
+        if (!allowed) {
+          throw new Error(`Refused: ${p.from} isn't an agent workspace or a local clone of a repo on this Gitea server.`);
+        }
+        const secrets = [c.tokenFile, c.sshKeyFile].filter(Boolean).map((f) => {
+          try {
+            return fs.realpathSync(expandHome(f));
+          } catch {
+            return path.resolve(expandHome(f));
+          }
+        });
+        const files: Array<{ src: string; rel: string }> = [];
+        const refused: string[] = [];
+        const visit = (abs: string, rel: string) => {
+          if (files.length >= MAX_COPY_FILES) return;
+          const st = fs.lstatSync(abs);
+          if (st.isSymbolicLink()) return void refused.push(`${rel}: symlink`);
+          if (st.isDirectory()) {
+            for (const name of fs.readdirSync(abs)) {
+              if (NO_COPY_DIRS.has(name)) continue;
+              visit(path.join(abs, name), rel ? `${rel}/${name}` : name);
+            }
+            return;
+          }
+          if (!st.isFile()) return;
+          const why =
+            secrets.includes(abs) ? "the Gitea token or SSH key"
+            : rel.split("/").some((seg) => NO_COPY_DIRS.has(seg)) ? "inside a private folder"
+            : NO_COPY_NAMES.test(rel) ? "looks like a key, credentials or database file"
+            : secretFileName(rel)
+            ?? (st.size > MAX_FILE_BYTES ? "over 1 MB" : null);
+          if (why) refused.push(`${rel}: ${why}`);
+          else files.push({ src: abs, rel });
+        };
+        for (const rel of p.paths as string[]) {
+          const src = safeJoin(from, rel);
+          if (!fs.existsSync(src)) throw new Error(`${rel} isn't in ${p.from}.`);
+          visit(src, path.relative(from, src).split(path.sep).join("/"));
+        }
+        if (refused.length) {
+          throw new Error(`Refused to copy (nothing was copied):\n- ${refused.join("\n- ")}`);
+        }
+        if (!files.length) throw new Error("Nothing to copy.");
+        const prefix = (p.to ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        const written: string[] = [];
+        for (const f of files) {
+          const destRel = prefix ? `${prefix}/${f.rel}` : f.rel;
+          const dest = safeJoin(dir, destRel);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.copyFileSync(f.src, dest);
+          written.push(destRel);
+        }
+        const branch = await currentBranch(c, dir);
+        const more = files.length >= MAX_COPY_FILES ? ` (stopped at ${MAX_COPY_FILES} files)` : "";
+        return ok(`Copied ${written.length} file(s) into ${full} on ${branch}${more}: ${written.slice(0, 30).join(", ")}${written.length > 30 ? ", ..." : ""}. Not committed yet.`, {
+          files: written,
+          branch,
+        });
+      },
+    },
+    {
+      name: "gitea_remove_file",
+      label: "Gitea: remove file",
+      description:
+        "Remove a file or folder from the checkout's current branch (git rm). Nothing is deleted on the server: the removal goes out with gitea_commit, gitea_push and a PR the owner merges.",
+      parameters: Type.Object({ repo: Repo, path: Type.String({ description: "file or folder inside the repo" }) }),
+      writes: true,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        await refuseDefault(full, dir);
+        const target = safeJoin(dir, p.path);
+        if (!fs.existsSync(target)) throw new Error(`${p.path} isn't in the checkout of ${full}.`);
+        const rel = path.relative(dir, target).split(path.sep).join("/");
+        const removed = await removePath(C(), dir, rel);
+        return ok(`Removed ${removed.length} file(s) on ${await currentBranch(C(), dir)} (${full}): ${removed.slice(0, 20).join(", ")}. Not committed yet.`, {
+          files: removed,
+        });
+      },
+    },
+    {
+      name: "gitea_move_file",
+      label: "Gitea: move or rename file",
+      description: "Move or rename a file or folder in the checkout's current branch (git mv). Goes out with gitea_commit and gitea_push.",
+      parameters: Type.Object({ repo: Repo, from: Type.String(), to: Type.String() }),
+      writes: true,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        await refuseDefault(full, dir);
+        const src = safeJoin(dir, p.from);
+        const dest = safeJoin(dir, p.to);
+        if (!fs.existsSync(src)) throw new Error(`${p.from} isn't in the checkout of ${full}.`);
+        if (fs.existsSync(dest)) throw new Error(`${p.to} already exists; pick another name.`);
+        const rel = (x: string) => path.relative(dir, x).split(path.sep).join("/");
+        await movePath(C(), dir, rel(src), rel(dest));
+        return ok(`Moved ${rel(src)} to ${rel(dest)} (${full}). Not committed yet.`);
+      },
+    },
+    {
+      name: "gitea_sync_branch",
+      label: "Gitea: catch a branch up",
+      description:
+        "Bring the checkout's work branch up to date with the latest default branch by merging it in (a merge commit; never a rebase or force-push). On a conflict it stops, changes nothing and lists the files. Push afterwards with gitea_push.",
+      parameters: Type.Object({ repo: Repo }),
+      writes: true,
+      async execute(_id, p, run = UNKNOWN_RUN) {
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        const base = await defaultBranch(full);
+        const branch = await currentBranch(C(), dir);
+        if (branch === base) throw new Error(`The checkout is on ${base} itself; there is nothing to catch up. Use gitea_checkout to update it.`);
+        const r = await syncBranch(C(), dir, base, trailers(run));
+        return r.status === "up-to-date"
+          ? ok(`${branch} already has everything on ${base}.`, { ...r })
+          : ok(`Merged ${r.behind} new commit(s) from ${base} into ${branch} (${String(r.sha).slice(0, 8)}). Not pushed yet: run gitea_push.`, { ...r });
+      },
+    },
+
+    // ---------- write: Gitea ----------
+    {
+      name: "gitea_open_pr",
+      label: "Gitea: open pull request",
+      description:
+        "Open a pull request from the checkout's current (pushed) branch into the default branch, or `base`. Body should say what changed and why. If the branch already has an open PR, returns that one.",
+      parameters: Type.Object({
+        repo: Repo,
+        title: Type.String(),
+        body: Type.String(),
+        base: Type.Optional(Type.String()),
+      }),
+      writes: true,
+      async execute(_id, p, run = UNKNOWN_RUN) {
+        const full = R(p.repo);
+        const dir = needCheckout(full);
+        const base = p.base || (await defaultBranch(full));
+        const head = await currentBranch(C(), dir);
+        if (head === base) throw new Error(`The checkout is on ${base} itself; check out a work branch first.`);
+        if ((await unpushedCount(C(), dir, head, base)) > 0) {
+          throw new Error(`${head} has commits that aren't pushed yet. Run gitea_push first.`);
+        }
+        const open: any[] = await A()
+          .get(`/repos/${full}/pulls?state=open&limit=50`)
+          .catch(() => []);
+        const existing = (Array.isArray(open) ? open : []).find((x) => x?.head?.ref === head && x?.base?.ref === base);
+        if (existing) {
+          return ok(
+            `PR #${existing.number} is already open for ${head}; the pushed commits are in it. Use gitea_update_pr to change its title or body.\n${existing.html_url}`,
+            { number: existing.number, url: existing.html_url, existing: true },
+          );
+        }
+        const pr = await A().post(`/repos/${full}/pulls`, { head, base, title: p.title, body: p.body + footer(run, "Opened") });
+        return ok(`Opened PR #${pr.number}: ${pr.title}\n${pr.html_url}`, { number: pr.number, url: pr.html_url });
+      },
+    },
+    {
+      name: "gitea_update_pr",
+      label: "Gitea: update pull request",
+      description:
+        "Change a PR's title or body, or close it (close=true). Closing a PR whose branch the agent didn't create needs the owner's approval. Merging is not possible with this plugin.",
+      parameters: Type.Object({
+        repo: Repo,
+        number: Num,
+        title: Type.Optional(Type.String()),
+        body: Type.Optional(Type.String()),
+        close: Type.Optional(Type.Boolean()),
+      }),
+      writes: true,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const patch: Record<string, unknown> = {};
+        if (p.title) patch.title = p.title;
+        if (p.body !== undefined) patch.body = p.body;
+        if (p.close) patch.state = "closed";
+        if (!Object.keys(patch).length) throw new Error("Nothing to change: give title, body or close=true.");
+        const pr = await A().patch(`/repos/${full}/pulls/${p.number}`, patch);
+        return ok(`Updated PR #${pr.number} (${pr.state}).\n${pr.html_url}`, { url: pr.html_url });
+      },
+    },
+    {
+      name: "gitea_comment",
+      label: "Gitea: comment",
+      description: "Add a comment to a pull request or issue.",
+      parameters: Type.Object({ repo: Repo, number: Num, body: Type.String() }),
+      writes: true,
+      async execute(_id, p, run = UNKNOWN_RUN) {
+        const full = R(p.repo);
+        const c = await A().post(`/repos/${full}/issues/${p.number}/comments`, { body: p.body + footer(run, "Posted") });
+        return ok(`Commented on #${p.number}.\n${c.html_url}`, { url: c.html_url });
+      },
+    },
+    {
+      name: "gitea_open_issue",
+      label: "Gitea: open issue",
+      description: "Open a new issue in a repo.",
+      parameters: Type.Object({ repo: Repo, title: Type.String(), body: Type.String() }),
+      writes: true,
+      async execute(_id, p, run = UNKNOWN_RUN) {
+        const full = R(p.repo);
+        const i = await A().post(`/repos/${full}/issues`, { title: p.title, body: p.body + footer(run, "Opened") });
+        return ok(`Opened issue #${i.number}: ${i.title}\n${i.html_url}`, { number: i.number, url: i.html_url });
+      },
+    },
+    {
+      name: "gitea_create_repo",
+      label: "Gitea: create repo",
+      description:
+        "Create a new repo under the configured account (private by default). Always needs the owner's approval. The token needs the write:user (or write:organization) scope.",
+      parameters: Type.Object({
+        name: Type.String({ description: "repo name, letters/numbers/-/_/." }),
+        description: Type.Optional(Type.String()),
+        private: Type.Optional(Type.Boolean({ description: "default true" })),
+      }),
+      writes: true,
+      async execute(_id, p) {
+        const c = C();
+        if (!/^[A-Za-z0-9_.-]+$/.test(p.name)) throw new Error(`"${p.name}" isn't a valid repo name.`);
+        const body = {
+          name: p.name,
+          description: p.description ?? "",
+          private: p.private ?? true,
+          auto_init: true,
+          default_branch: "main",
+        };
+        // Try as an organization first; fall back to the token's own user.
+        let repo: any;
+        try {
+          repo = await A().post(`/orgs/${encodeURIComponent(c.owner)}/repos`, body);
+        } catch (e: any) {
+          if (e?.status !== 404 && e?.status !== 403) throw e;
+          repo = await A().post(`/user/repos`, body);
+        }
+        return ok(
+          `Created ${repo.full_name} (${repo.private ? "private" : "public"}). It is pr-only until the owner reruns setup.\n${repo.html_url}`,
+          { url: repo.html_url },
+        );
+      },
+    },
+    // ---------- write-ups of system changes ----------
+    {
+      name: "gitea_docs_route",
+      label: "Gitea: where does a write-up go",
+      description:
+        "Find the repo and changelog file for a change to a server, VM, container, service or device (the 'thing'). Uses each repo's AGENTS.md \"## Agent docs\" section, the plugin's routes, then the default docs repo. If nothing matches, lists candidate repos: ask the owner which one.",
+      parameters: Type.Object({
+        thing: Type.String({ description: 'What changed, as you would name it, e.g. "web-01" or "vm-105"' }),
+      }),
+      writes: false,
+      async execute(_id, p) {
+        const { route, candidates } = await book.resolve(p.thing);
+        if (!route) {
+          const list = candidates.length ? candidates.map((c) => `- ${c.repo}: ${c.about}`).join("\n") : "(no repos visible)";
+          return ok(
+            `No docs repo covers "${p.thing}" and no default is set. Ask the owner which repo it belongs in, then pass repo (and path if needed) to gitea_record_change, ` +
+              `and offer to add an "## Agent docs" section to that repo's AGENTS.md so it routes on its own next time.\nCandidates:\n${list}`,
+            { matched: false, candidates },
+          );
+        }
+        const file = entryPath(route.path, p.thing);
+        const how = route.source === "agents.md" ? "its AGENTS.md" : route.source === "config" ? "the plugin's routes" : "the default docs repo";
+        return ok(`${p.thing} → ${route.repo}, file ${file} (from ${how}).${route.purpose ? `\nThat repo: ${route.purpose}` : ""}`, {
+          matched: true,
+          repo: route.repo,
+          path: file,
+          source: route.source,
+        });
+      },
+    },
+    {
+      name: "gitea_record_change",
+      label: "Gitea: record a system change",
+      description:
+        "Write up one change to a server, VM, container, service or device in its changelog, in one call: finds the repo (or use repo/path), " +
+        "adds a dated entry (what, why, who approved it, how to undo) on today's branch for that thing, commits, pushes and opens the day's PR, " +
+        "or adds to it if it is still open. One PR per thing per day. Never merges.",
+      parameters: Type.Object({
+        thing: Type.String({ description: 'The server, VM, container, service or device that changed, e.g. "web-01"' }),
+        summary: Type.String({ description: "One line: what changed" }),
+        why: Type.String(),
+        undo: Type.String({ description: "How to undo it" }),
+        approvedBy: Type.Optional(Type.String({ description: 'Who approved it and when, e.g. "the owner in chat, 2026-01-02", or the scheduled job' })),
+        what: Type.Optional(Type.String({ description: "More detail on what was done, if the summary isn't enough" })),
+        details: Type.Optional(Type.Array(Type.String(), { description: "Extra lines, e.g. ID, host, IP and purpose of a new machine" })),
+        repo: Type.Optional(Type.String({ description: "Docs repo, when the owner named one" })),
+        path: Type.Optional(Type.String({ description: "Changelog path in that repo; {thing} is replaced" })),
+      }),
+      writes: true,
+      async execute(_id, p, run = UNKNOWN_RUN) {
+        const c = C();
+        for (const k of ["thing", "summary", "why", "undo"] as const) {
+          if (typeof p[k] !== "string" || !p[k].trim()) throw new Error(`Give ${k}.`);
+        }
+        let repoName: string;
+        let template: string;
+        if (p.repo) {
+          repoName = R(p.repo);
+          template = p.path || c.docsPath;
+        } else {
+          const { route } = await book.resolve(p.thing);
+          if (!route) throw new Error(`No docs repo covers "${p.thing}" and no default is set. Ask the owner which repo, then call again with repo.`);
+          repoName = route.repo;
+          template = p.path || route.path;
+        }
+        const file = entryPath(template, p.thing);
+        const base = await defaultBranch(repoName);
+        const date = localDate();
+        const slug = thingSlug(p.thing);
+        const prs: any[] = await A()
+          .get(`/repos/${repoName}/pulls?state=all&limit=50&sort=recentupdate`)
+          .catch(() => []);
+        const pick = pickChangelogBranch(c.branchPrefix, slug, date, Array.isArray(prs) ? prs : []);
+        const co = await checkout(c, repoName, pick.short, base, "pr-only");
+        const target = safeJoin(co.dir, file);
+        const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
+        const now = new Date();
+        const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+        const recordedBy = `OpenClaw agent \`${run.agentId || "unknown"}\`${run.trigger && !/^(user|manual)$/i.test(run.trigger) ? ` (${run.trigger} run)` : ""}, ${hhmm}, through the gitea plugin`;
+        const entry = formatEntry(date, { thing: p.thing, summary: p.summary, what: p.what, why: p.why, approvedBy: p.approvedBy, undo: p.undo, details: p.details, recordedBy });
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, insertEntry(existing, p.thing, entry, c.docsOrder));
+        const summary = p.summary.replace(/\s+/g, " ").trim();
+        const cm = await commit(c, co.dir, `${p.thing}: ${summary}`, [file], [env.token()], trailers(run));
+        await push(c, co.dir);
+        const line = `- ${hhmm} ${summary}`;
+        let number: number;
+        let url: string;
+        if (pick.open) {
+          const body = String(pick.open.body ?? "");
+          const cut = body.indexOf("\n\n---\n");
+          const next = cut >= 0 ? `${body.slice(0, cut)}\n${line}${body.slice(cut)}` : `${body}\n${line}`;
+          await A().patch(`/repos/${repoName}/pulls/${pick.open.number}`, { body: next });
+          number = pick.open.number;
+          url = pick.open.html_url;
+        } else {
+          const body = `Changes to **${p.thing}** on ${date}, one entry each in \`${file}\`:\n\n${line}` + footer(run, "Opened");
+          const pr = await A().post(`/repos/${repoName}/pulls`, { head: co.branch, base, title: `${p.thing}: changes on ${date}`, body });
+          number = pr.number;
+          url = pr.html_url;
+        }
+        return ok(
+          `Recorded in ${repoName} ${file} (${cm.sha.slice(0, 8)}). ${pick.open ? `Added to the open PR #${number}` : `Opened PR #${number}`} for ${p.thing} today; the owner merges it.\n${url}`,
+          { repo: repoName, path: file, branch: co.branch, sha: cm.sha, number, url, thing: p.thing, added: !!pick.open },
+        );
+      },
+    },
+  ];
+  return tools;
+}
+
+export const TOOL_NAMES = [
+  "gitea_status",
+  "gitea_list_repos",
+  "gitea_list_dir",
+  "gitea_read_file",
+  "gitea_log",
+  "gitea_list_branches",
+  "gitea_list_prs",
+  "gitea_view_pr",
+  "gitea_pr_diff",
+  "gitea_list_issues",
+  "gitea_view_issue",
+  "gitea_checkout",
+  "gitea_write_file",
+  "gitea_commit",
+  "gitea_push",
+  "gitea_copy_in",
+  "gitea_remove_file",
+  "gitea_move_file",
+  "gitea_sync_branch",
+  "gitea_open_pr",
+  "gitea_update_pr",
+  "gitea_comment",
+  "gitea_open_issue",
+  "gitea_create_repo",
+  "gitea_docs_route",
+  "gitea_record_change",
+] as const;
+
+/** Repo a tool call is about, for the log. */
+function repoOf(cfg: GiteaConfig, params: any): string {
+  try {
+    if (typeof params?.repo === "string") return fullName(cfg, params.repo);
+    if (typeof params?.name === "string") return `${cfg.owner}/${params.name}`;
+  } catch {
+    /* not a valid name: the tool says so */
+  }
+  return "";
+}
+
+/**
+ * Run a tool and, for write tools, add a line to the action log (what, where, who;
+ * never contents or the token). Errors are logged and passed on.
+ */
+export async function invoke(tool: GiteaTool, env: ToolEnv, toolCallId: string, params: any, run: RunInfo): Promise<ToolResult> {
+  const log = (okFlag: boolean, result: string, ref?: string) => {
+    if (!tool.writes) return;
+    let cfg: GiteaConfig;
+    try {
+      cfg = env.config();
+    } catch {
+      return;
+    }
+    let token = "";
+    try {
+      token = env.token();
+    } catch {
+      /* nothing to redact */
+    }
+    logAction(
+      cfg,
+      {
+        agent: run.agentId,
+        trigger: run.trigger,
+        session: run.sessionId,
+        tool: tool.name,
+        repo: repoOf(cfg, params),
+        ok: okFlag,
+        result,
+        ...(ref ? { ref } : {}),
+      },
+      [token],
+    );
+  };
+  try {
+    const r = await tool.execute(toolCallId, params ?? {}, run);
+    const d = r.details ?? {};
+    const ref = d.number !== undefined ? `#${d.number}` : typeof d.sha === "string" ? d.sha.slice(0, 12) : typeof d.branch === "string" ? d.branch : undefined;
+    log(true, r.content[0]?.text.split("\n")[0] ?? "", ref);
+    return r;
+  } catch (e) {
+    log(false, (e as Error).message ?? String(e));
+    throw e;
+  }
+}

@@ -1,0 +1,148 @@
+{
+  "id": "gitea",
+  "name": "Gitea for OpenClaw",
+  "description": "Guarded Gitea tools: read repos, branch, commit, push, open PRs and issues, and write up changes to servers and services in the right repo. Never merges or deletes anything on the server. Set up once with `openclaw gitea setup`.",
+  "version": "0.4.0",
+  "categories": ["developer-tools"],
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "conversationAccess": ["read"],
+    "tools": [
+      "gitea_status",
+      "gitea_list_repos",
+      "gitea_list_dir",
+      "gitea_read_file",
+      "gitea_log",
+      "gitea_list_branches",
+      "gitea_list_prs",
+      "gitea_view_pr",
+      "gitea_pr_diff",
+      "gitea_list_issues",
+      "gitea_view_issue",
+      "gitea_checkout",
+      "gitea_write_file",
+      "gitea_commit",
+      "gitea_push",
+      "gitea_copy_in",
+      "gitea_remove_file",
+      "gitea_move_file",
+      "gitea_sync_branch",
+      "gitea_open_pr",
+      "gitea_update_pr",
+      "gitea_comment",
+      "gitea_open_issue",
+      "gitea_create_repo",
+      "gitea_docs_route",
+      "gitea_record_change"
+    ]
+  },
+  "cliCommands": [
+    {
+      "name": "gitea",
+      "description": "Set up and check the Gitea plugin",
+      "hasSubcommands": true
+    }
+  ],
+  "skills": ["./skills/gitea"],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "baseUrl": { "type": "string", "description": "Gitea base URL, e.g. https://git.example.com" },
+      "owner": { "type": "string", "description": "User or organization whose repos are used by default" },
+      "tokenFile": { "type": "string", "description": "File with the API token (bare, or GITEA_TOKEN=...). The token itself is never stored in config." },
+      "remoteTemplate": { "type": "string", "description": "Git remote URL pattern with {sshUser} {sshHost} {sshPort} {owner} {repo}" },
+      "sshHost": { "type": "string" },
+      "sshPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+      "sshUser": { "type": "string" },
+      "sshKeyFile": { "type": "string" },
+      "authorName": { "type": "string" },
+      "authorEmail": { "type": "string" },
+      "branchPrefix": { "type": "string" },
+      "workdir": { "type": "string" },
+      "repoRules": {
+        "type": "object",
+        "additionalProperties": { "type": "string", "enum": ["pr-only", "direct-push"] }
+      },
+      "shellGuard": {
+        "type": "string",
+        "enum": ["off", "ask", "block"],
+        "description": "What to do with shell commands that reach Gitea outside the plugin (git push, API calls, tea, the token or SSH key)"
+      },
+      "guardPatterns": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Extra text that marks a shell command as Gitea access, e.g. a wrapper script's name"
+      },
+      "guardExtraHosts": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Other host names or addresses that reach the Gitea server. Gitea's own host behind a proxy, for example. Names are not resolved to addresses."
+      },
+      "offerPrs": {
+        "type": "string",
+        "enum": ["ask", "off"],
+        "description": "ask: remind the agent to offer a PR for changed files that belong in a Gitea repo"
+      },
+      "offerSkipRepos": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Repos (owner/repo) never offered as PRs, e.g. an agent workspace that a backup job pushes"
+      },
+      "automation": {
+        "type": "string",
+        "enum": ["pr", "off"],
+        "description": "pr: automated runs (cron, heartbeat) open PRs without asking, within limits; off: they can't change Gitea"
+      },
+      "dailyCaps": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prs": { "type": "integer", "minimum": 0 },
+          "issues": { "type": "integer", "minimum": 0 },
+          "comments": { "type": "integer", "minimum": 0 }
+        },
+        "description": "Per agent, per day, in automated runs"
+      },
+      "approvalTimeoutMs": {
+        "type": "integer",
+        "minimum": 30000,
+        "maximum": 3600000,
+        "description": "How long an approval request waits for the owner"
+      },
+      "docsOffer": {
+        "type": "string",
+        "enum": ["ask", "off"],
+        "description": "ask: keep a short write-up rule in every prompt and remind the agent to record system changes it made"
+      },
+      "defaultDocsRepo": { "type": "string", "description": "owner/repo for write-ups when no route matches; empty = ask the owner" },
+      "docsRoutes": {
+        "type": "array",
+        "description": "Routes kept in config; repos can also describe themselves in AGENTS.md (## Agent docs)",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repo"],
+          "properties": {
+            "repo": { "type": "string" },
+            "covers": { "type": "array", "items": { "type": "string" } },
+            "path": { "type": "string" }
+          }
+        }
+      },
+      "docsPath": { "type": "string", "description": "Changelog path; {thing} is replaced by the server or service name" },
+      "docsOrder": { "type": "string", "enum": ["newest-first", "oldest-first"] },
+      "changeSignals": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Extra rules (regular expressions on the command) for telling a change from a look",
+        "properties": {
+          "change": { "type": "array", "items": { "type": "string" } },
+          "look": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}
