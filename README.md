@@ -16,9 +16,46 @@ You enter your server, account, token and SSH details **once** with
 `openclaw gitea setup`. They're kept in OpenClaw's config, with the token in its
 own file, so restarts and OpenClaw updates keep them.
 
+**Works with Gitea 28.** Version 0.5 is tested with Gitea up to 28.4.0, the
+current release, and with 1.21.11. It uses several of Gitea's newer API
+features where the server has them, and falls back on older servers. See
+[Requirements](#requirements).
+
+## What's new in 0.5
+
+- **Tested on Gitea 28.4.0.** Setup, doctor and `gitea_status` show the
+  server's version and whether it was tested. On a newer Gitea, the agent gets
+  a one-line note once per session, and nothing is blocked
+  (`giteaVersionCheck: off` silences the note).
+- **Token check.** Doctor and setup list the token's scopes. They warn when one
+  the plugin needs is missing, or when the token has admin-level scopes it never
+  uses. Setup also says when the token belongs to a Gitea bot account, since
+  PRs and comments then show as the bot.
+- **No lost PR edits.** When the agent edits a PR's title or description, Gitea
+  refuses the edit if someone changed the PR after the agent read it. The
+  agent reads it again instead of overwriting the other person's change.
+- **New tool, `gitea_compare`.** It shows the commits and files a branch has
+  that another branch doesn't, for example before opening a PR.
+- **Smaller additions.**
+  - `gitea_log` filters by date (`since`, `until`).
+  - `gitea_list_branches` filters by name.
+  - `gitea_view_pr` shows draft status, size (+/- lines, files changed) and
+    requested reviewers.
+  - Finding a branch's open PR no longer misses PRs past the first 50.
+- **One daily limit across all tools.** In automated runs, every PR, issue
+  and comment counts against the day's limit, whichever tool creates it. The
+  slot is taken before the request is sent.
+- **Safer prompt notes.** File and repo names in the notes the plugin adds to
+  the agent's prompt go in an escaped data block, so they can't pass as
+  instructions.
+- **Security fix.** API request paths can no longer be steered to other Gitea
+  endpoints with `..` segments (for example in a file path given to a read
+  tool). Every earlier version has this hole, so update if you run 0.4.x or
+  older.
+
 ## What you get
 
-- **26 `gitea_*` tools** for reading and changing repos, PRs and issues, and for
+- **27 `gitea_*` tools** for reading and changing repos, PRs and issues, and for
   writing up system changes (listed below).
 - **Branch → commit → push → PR.** Every repo is pr-only unless you say
   otherwise. In pr-only repos the default branch can't be written to.
@@ -402,6 +439,10 @@ openclaw plugins uninstall gitea
 ```
 
 The token file and the clone folder stay until you delete them.
+
+After an update that adds tools (0.5 adds `gitea_compare`), run
+`openclaw gitea doctor`. If an agent has a tool allow-list, doctor warns that
+it leaves out the new tool; rerun `openclaw gitea setup` to add it.
 
 OpenClaw installs plugin dependencies with lifecycle scripts turned off, so it
 never builds a plugin itself. That's why installs use release tags, which
