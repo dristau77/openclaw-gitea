@@ -2,13 +2,14 @@ import * as fs from "node:fs";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { Type, type TSchema } from "typebox";
-import { logAction, todaysActions } from "./actionlog.js";
-import { enc, type GiteaApi } from "./api.js";
+import { type CreateOp, logAction, reserveOp, todaysActions } from "./actionlog.js";
+import { enc, GiteaHttpError, issueNumber, type GiteaApi } from "./api.js";
+import { NoticeOnce, cachedVersion, giteaStatus, newerNote, versionLine } from "./compat.js";
 import { type GiteaConfig, checkoutDir, expandHome, fullName, pluginVersion, ruleFor } from "./config.js";
 import { checkout, commit, currentBranch, git, hasCheckout, movePath, push, removePath, syncBranch, unpushedCount } from "./git.js";
 import { readInside, safeJoin, secretFileName, writeInside } from "./guards.js";
 import { repoFromRemote } from "./offers.js";
-import { type RunInfo, UNKNOWN_RUN, footer, trailers, triggerWords } from "./runctx.js";
+import { type RunInfo, UNKNOWN_RUN, footer, isAutomated, trailers, triggerWords } from "./runctx.js";
 import { guardHosts } from "./shellguard.js";
 import { thingSlug } from "./changes.js";
 import { RouteBook, entryPath, formatEntry, insertEntry, localDate, pickChangelogBranch } from "./docs.js";
@@ -120,6 +121,33 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       throw new Error(`Refused: ${full} is pr-only and the checkout is on ${base}. Run gitea_checkout with a work branch first.`);
     }
   };
+  /**
+   * Take one unit of the daily creation budget before a PR, issue or comment
+   * is created, by any tool. Throws (nothing created) when the limit is used up.
+   */
+  const reserve = (run: RunInfo, tool: string, repo: string, op: CreateOp) => {
+    const refused = reserveOp(C(), run, tool, repo, op, isAutomated(run));
+    if (refused) throw new Error(refused);
+  };
+  /**
+   * The open PR from `head` into `base`, or null. Newer Gitea answers this
+   * directly (GET /pulls/{base}/{head}), which also finds PRs past the first
+   * page; older servers, and any doubt, fall back to scanning the open PRs.
+   */
+  const findOpenPr = async (full: string, base: string, head: string): Promise<any | null> => {
+    if (!base.includes("/")) {
+      try {
+        const pr = await A().get(`/repos/${full}/pulls/${enc(base)}/${enc(head)}`);
+        if (pr?.state === "open" && pr?.head?.ref === head && pr?.base?.ref === base) return pr;
+      } catch {
+        /* 404 = no such PR, or an older Gitea without this endpoint: scan instead */
+      }
+    }
+    const open: any[] = await A()
+      .get(`/repos/${full}/pulls?state=open&limit=50`)
+      .catch(() => []);
+    return (Array.isArray(open) ? open : []).find((x) => x?.head?.ref === head && x?.base?.ref === base) ?? null;
+  };
 
   const tools: GiteaTool[] = [
     // ---------- read ----------
@@ -136,7 +164,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
           .map(([k]) => k);
         const server = await A()
           .version()
-          .then((v) => `Gitea ${v}`)
+          .then((v) => versionLine(v).text)
           .catch((e: Error) => `unreachable (${e.message.slice(0, 120)})`);
         const today = todaysActions(c);
         return ok(
@@ -153,7 +181,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
               : `shell guard: ${c.shellGuard} (shell commands that push with git, call this server, run tea or touch the token are ${c.shellGuard === "block" ? "refused" : "sent to the owner for approval"}; use these tools instead)`,
             `PR offers: ${c.offerPrs === "ask" ? "on (offer the owner a PR for Gitea work that isn't in one)" : "off"}`,
             c.automation === "pr"
-              ? `automated runs: open PRs without asking; never push default branches, create repos or close PRs; per agent per day at most ${c.dailyCaps.prs} PRs, ${c.dailyCaps.issues} issues, ${c.dailyCaps.comments} comments`
+              ? `automated runs: open PRs without asking; never push default branches, create repos or close PRs; per agent per day at most ${c.dailyCaps.prs} PRs, ${c.dailyCaps.issues} issues, ${c.dailyCaps.comments} comments, counted across all tools`
               : "automated runs: may read but not change Gitea",
             c.docsOffer === "ask"
               ? `write-ups of system changes: on (one PR per changed thing per day with gitea_record_change; default docs repo ${c.defaultDocsRepo || "none: ask the owner"})`
@@ -215,19 +243,36 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
     {
       name: "gitea_log",
       label: "Gitea: commit log",
-      description: "Recent commits on a branch (default: default branch).",
+      description: "Recent commits on a branch (default: default branch), optionally only those since and/or until a date.",
       parameters: Type.Object({
         repo: Repo,
         ref: Type.Optional(Type.String()),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+        since: Type.Optional(Type.String({ description: 'Only commits after this date, e.g. "2026-01-02" or "2026-01-02T15:00:00Z"' })),
+        until: Type.Optional(Type.String({ description: "Only commits before this date" })),
       }),
       writes: false,
       async execute(_id, p) {
         const full = R(p.repo);
         const sha = p.ref ? `&sha=${encodeURIComponent(p.ref)}` : "";
-        const res = await A().get(
-          `/repos/${full}/commits?limit=${p.limit ?? 10}${sha}&stat=false&verification=false&files=false`,
+        const dates: string[] = [];
+        for (const k of ["since", "until"] as const) {
+          if (p[k] === undefined) continue;
+          const d = new Date(String(p[k]));
+          if (Number.isNaN(d.getTime())) throw new Error(`${k} must be a date like 2026-01-02 or 2026-01-02T15:00:00Z.`);
+          dates.push(`&${k}=${encodeURIComponent(d.toISOString())}`);
+        }
+        // since/until are newer than Gitea 1.21; older servers ignore them, so
+        // the dates are also checked here.
+        const raw = await A().get(
+          `/repos/${full}/commits?limit=${p.limit ?? 10}${sha}${dates.join("")}&stat=false&verification=false&files=false`,
         );
+        const from = p.since !== undefined ? new Date(String(p.since)).getTime() : -Infinity;
+        const to = p.until !== undefined ? new Date(String(p.until)).getTime() : Infinity;
+        const res = (Array.isArray(raw) ? raw : []).filter((c: any) => {
+          const t = new Date(String(c?.commit?.committer?.date ?? c?.commit?.author?.date ?? "")).getTime();
+          return Number.isNaN(t) || (t >= from && t <= to);
+        });
         return ok(
           untrusted(
             res
@@ -243,14 +288,20 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
     {
       name: "gitea_list_branches",
       label: "Gitea: list branches",
-      description: "List a repo's branches.",
-      parameters: Type.Object({ repo: Repo }),
+      description: "List a repo's branches, optionally only those whose name contains `query`.",
+      parameters: Type.Object({ repo: Repo, query: Type.Optional(Type.String({ description: "part of the branch name" })) }),
       writes: false,
       async execute(_id, p) {
         const full = R(p.repo);
-        const res = await A().get(`/repos/${full}/branches?limit=50`);
+        const q = p.query ? `&q=${encodeURIComponent(p.query)}` : "";
+        const raw = await A().get(`/repos/${full}/branches?limit=50${q}`);
+        // Newer Gitea filters on the server; 1.21 and older ignore q, so filter here too.
+        const needle = String(p.query ?? "").toLowerCase();
+        const res = (Array.isArray(raw) ? raw : []).filter((b: any) => !needle || String(b?.name ?? "").toLowerCase().includes(needle));
         return ok(
-          untrusted(res.map((b: any) => `${b.name}\t${String(b.commit.id).slice(0, 8)}${b.protected ? "\tprotected" : ""}`).join("\n")),
+          untrusted(
+            res.map((b: any) => `${b.name}\t${String(b.commit.id).slice(0, 8)}${b.protected ? "\tprotected" : ""}`).join("\n") || "(none)",
+          ),
         );
       },
     },
@@ -265,7 +316,9 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         const res = await A().get(`/repos/${full}/pulls?state=${p.state ?? "open"}&limit=50`);
         return ok(
           untrusted(
-            res.map((x: any) => `#${x.number}\t${x.merged ? "merged" : x.state}\t${x.head.ref} -> ${x.base.ref}\t${x.title}`).join("\n") ||
+            res
+              .map((x: any) => `#${x.number}\t${x.merged ? "merged" : x.state}${x.draft ? " (draft)" : ""}\t${x.head.ref} -> ${x.base.ref}\t${x.title}`)
+              .join("\n") ||
               "(none)",
           ),
         );
@@ -278,6 +331,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       parameters: Type.Object({ repo: Repo, number: Num }),
       writes: false,
       async execute(_id, p) {
+        p.number = issueNumber(p.number); // OpenClaw may not enforce the schema: never put an unchecked value in a URL
         const full = R(p.repo);
         const pr = await A().get(`/repos/${full}/pulls/${p.number}`);
         const files = await A()
@@ -301,9 +355,19 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
             }
           }
         }
+        // Newer Gitea sends totals and team reviewer requests with the PR; 1.21 and older omit some.
+        const totals =
+          typeof pr.changed_files === "number"
+            ? `   +${pr.additions ?? 0} -${pr.deletions ?? 0} in ${pr.changed_files} file(s)`
+            : "";
+        const asked = [
+          ...(Array.isArray(pr.requested_reviewers) ? pr.requested_reviewers.map((u: any) => u?.login) : []),
+          ...(Array.isArray(pr.requested_reviewers_teams) ? pr.requested_reviewers_teams.map((t: any) => `team ${t?.name}`) : []),
+        ].filter(Boolean);
         const out = [
           `#${pr.number} ${pr.title}`,
-          `state: ${pr.merged ? "merged" : pr.state}   ${pr.head.ref} -> ${pr.base.ref}   by ${pr.user?.login}`,
+          `state: ${pr.merged ? "merged" : pr.state}${pr.draft ? " (draft)" : ""}   ${pr.head.ref} -> ${pr.base.ref}   by ${pr.user?.login}${totals}`,
+          ...(asked.length ? [`review requested from: ${asked.join(", ")}`] : []),
           `link: ${pr.html_url}`,
           "",
           pr.body || "(no description)",
@@ -327,9 +391,67 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       parameters: Type.Object({ repo: Repo, number: Num }),
       writes: false,
       async execute(_id, p) {
+        p.number = issueNumber(p.number); // OpenClaw may not enforce the schema: never put an unchecked value in a URL
         const full = R(p.repo);
         const { text, truncated } = await A().getText(`/repos/${full}/pulls/${p.number}.diff`);
         return ok(untrusted(truncated ? `${text}\n\n[truncated at 200 KB]` : text), { truncated });
+      },
+    },
+    {
+      name: "gitea_compare",
+      label: "Gitea: compare branches",
+      description:
+        "What `head` has that `base` doesn't: its commits and the files they touch. Use it before opening a PR, or to see how far a branch is from the default branch. `base` defaults to the default branch. Needs a Gitea newer than 1.21.",
+      parameters: Type.Object({
+        repo: Repo,
+        head: Type.String({ description: "branch, tag or commit with the new work" }),
+        base: Type.Optional(Type.String({ description: "branch, tag or commit to compare against (default: the default branch)" })),
+      }),
+      writes: false,
+      async execute(_id, p) {
+        const full = R(p.repo);
+        const base = p.base || (await defaultBranch(full));
+        const head = String(p.head ?? "");
+        for (const [k, v] of [["base", base], ["head", head]] as const) {
+          if (!v.trim() || v.includes("..") || /[\s~^:?*\[\\]/.test(v)) throw new Error(`${k} "${v.slice(0, 80)}" is not a branch, tag or commit name.`);
+        }
+        let res: any;
+        try {
+          res = await A().get(`/repos/${full}/compare/${enc(base)}...${enc(head)}?files=true&verification=false`);
+        } catch (e) {
+          if (e instanceof GiteaHttpError && e.status === 404) {
+            throw new Error(`Gitea found nothing to compare (HTTP 404): check that ${base} and ${head} exist in ${full}. Gitea 1.21 and older have no compare API.`);
+          }
+          throw e;
+        }
+        // Gitea 28 lists newest first; sort oldest first by commit time
+        // (stable, so equal times keep the server's order reversed).
+        const when = (c: any) => new Date(String(c?.commit?.committer?.date ?? c?.commit?.author?.date ?? "")).getTime() || 0;
+        const commits: any[] = (Array.isArray(res?.commits) ? [...res.commits] : [])
+          .reverse()
+          .sort((a, b) => when(a) - when(b));
+        const total = Number(res?.total_commits ?? commits.length);
+        const files = new Map<string, string>();
+        for (const c of commits) {
+          for (const f of Array.isArray(c?.files) ? c.files : []) {
+            // keep the oldest status: a file added and then edited on the branch is "added"
+            if (f?.filename && files.size < 200 && !files.has(String(f.filename))) files.set(String(f.filename), String(f.status ?? "changed"));
+          }
+        }
+        const shown = commits.slice(-50);
+        const out = [
+          `${head} has ${total} commit(s) that ${base} doesn't (oldest first):`,
+          ...shown.map(
+            (c: any) =>
+              `  ${String(c.sha).slice(0, 8)}  ${String(c.commit?.author?.date ?? "").slice(0, 10)}  ${c.commit?.author?.name ?? "?"}  ${String(c.commit?.message ?? "").split("\n")[0]}`,
+          ),
+          ...(total > shown.length ? [`  (${total - shown.length} older not shown)`] : []),
+          "",
+          `files touched (${files.size}${files.size === 200 ? "+" : ""}):`,
+          ...[...files].slice(0, 100).map(([name, status]) => `  ${status}\t${name}`),
+          ...(files.size > 100 ? [`  (${files.size - 100} more not shown)`] : []),
+        ];
+        return ok(untrusted(out.join("\n")), { commits: total, files: files.size });
       },
     },
     {
@@ -351,6 +473,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       parameters: Type.Object({ repo: Repo, number: Num }),
       writes: false,
       async execute(_id, p) {
+        p.number = issueNumber(p.number); // OpenClaw may not enforce the schema: never put an unchecked value in a URL
         const full = R(p.repo);
         const i = await A().get(`/repos/${full}/issues/${p.number}`);
         const comments = await A().get(`/repos/${full}/issues/${p.number}/comments`);
@@ -648,16 +771,14 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         if ((await unpushedCount(C(), dir, head, base)) > 0) {
           throw new Error(`${head} has commits that aren't pushed yet. Run gitea_push first.`);
         }
-        const open: any[] = await A()
-          .get(`/repos/${full}/pulls?state=open&limit=50`)
-          .catch(() => []);
-        const existing = (Array.isArray(open) ? open : []).find((x) => x?.head?.ref === head && x?.base?.ref === base);
+        const existing = await findOpenPr(full, base, head);
         if (existing) {
           return ok(
             `PR #${existing.number} is already open for ${head}; the pushed commits are in it. Use gitea_update_pr to change its title or body.\n${existing.html_url}`,
             { number: existing.number, url: existing.html_url, existing: true },
           );
         }
+        reserve(run, "gitea_open_pr", full, "pr_created");
         const pr = await A().post(`/repos/${full}/pulls`, { head, base, title: p.title, body: p.body + footer(run, "Opened") });
         return ok(`Opened PR #${pr.number}: ${pr.title}\n${pr.html_url}`, { number: pr.number, url: pr.html_url });
       },
@@ -676,6 +797,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       }),
       writes: true,
       async execute(_id, p, run = UNKNOWN_RUN) {
+        p.number = issueNumber(p.number); // OpenClaw may not enforce the schema: never put an unchecked value in a URL
         const full = R(p.repo);
         if (p.title === undefined && p.body === undefined && !p.close) {
           throw new Error("Nothing to change: give title, body or close=true.");
@@ -703,7 +825,20 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
             url: before.html_url,
           });
         }
-        const pr = await A().patch(`/repos/${full}/pulls/${p.number}`, { ...editPatch, ...patchState });
+        // Newer Gitea refuses an edit when the PR changed since it was read
+        // (content_version), so a person's edit made in between isn't lost and
+        // the note below never quotes a stale "previous" description.
+        let pr: any;
+        try {
+          pr = await A().patch(`/repos/${full}/pulls/${p.number}`, { ...editPatch, ...patchState, ...versionOf(before) });
+        } catch (e) {
+          if (isEditConflict(e)) {
+            throw new Error(
+              `PR #${p.number} was changed on the server after it was read (someone edited it just now); nothing was changed. Read it again with gitea_view_pr, then retry.`,
+            );
+          }
+          throw e;
+        }
         let text = `Updated PR #${pr.number} (${pr.state}).\n${pr.html_url}`;
 
         const note: string[] = [];
@@ -752,7 +887,9 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       parameters: Type.Object({ repo: Repo, number: Num, body: Type.String() }),
       writes: true,
       async execute(_id, p, run = UNKNOWN_RUN) {
+        p.number = issueNumber(p.number); // OpenClaw may not enforce the schema: never put an unchecked value in a URL
         const full = R(p.repo);
+        reserve(run, "gitea_comment", full, "comment_created");
         const c = await A().post(`/repos/${full}/issues/${p.number}/comments`, { body: p.body + footer(run, "Posted") });
         return ok(`Commented on #${p.number}.\n${c.html_url}`, { url: c.html_url });
       },
@@ -765,6 +902,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
       writes: true,
       async execute(_id, p, run = UNKNOWN_RUN) {
         const full = R(p.repo);
+        reserve(run, "gitea_open_issue", full, "issue_created");
         const i = await A().post(`/repos/${full}/issues`, { title: p.title, body: p.body + footer(run, "Opened") });
         return ok(`Opened issue #${i.number}: ${i.title}\n${i.html_url}`, { number: i.number, url: i.html_url });
       },
@@ -896,6 +1034,10 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
           .get(`/repos/${repoName}/pulls?state=all&limit=50&sort=recentupdate`)
           .catch(() => []);
         const pick = pickChangelogBranch(c.branchPrefix, slug, date, Array.isArray(prs) ? prs : []);
+        // A new PR counts against the daily PR limit like any other, and the
+        // unit is taken before anything is checked out, committed or pushed.
+        // Adding to the day's open PR is not a new PR.
+        if (!pick.open) reserve(run, "gitea_record_change", repoName, "pr_created");
         const co = await checkout(c, repoName, pick.short, base, "pr-only");
         const existing = readInside(co.dir, file)?.toString("utf8") ?? null;
         const now = new Date();
@@ -909,13 +1051,30 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         const line = `- ${hhmm} ${summary}`;
         let number: number;
         let url: string;
+        let listNote = "";
         if (pick.open) {
-          const body = String(pick.open.body ?? "");
-          const cut = body.indexOf("\n\n---\n");
-          const next = cut >= 0 ? `${body.slice(0, cut)}\n${line}${body.slice(cut)}` : `${body}\n${line}`;
-          await A().patch(`/repos/${repoName}/pulls/${pick.open.number}`, { body: next });
           number = pick.open.number;
           url = pick.open.html_url;
+          // Add the line to the PR's list. Read the PR fresh and send its
+          // content_version, so an edit someone made meanwhile is never
+          // overwritten; on a conflict, read again and retry once.
+          let added = false;
+          for (let attempt = 0; attempt < 2 && !added; attempt++) {
+            const cur = await A()
+              .get(`/repos/${repoName}/pulls/${number}`)
+              .catch(() => null);
+            if (!cur) break;
+            const body = String(cur.body ?? "");
+            const cut = body.indexOf("\n\n---\n");
+            const next = cut >= 0 ? `${body.slice(0, cut)}\n${line}${body.slice(cut)}` : `${body}\n${line}`;
+            try {
+              await A().patch(`/repos/${repoName}/pulls/${number}`, { body: next, ...versionOf(cur) });
+              added = true;
+            } catch (e) {
+              if (!isEditConflict(e)) break;
+            }
+          }
+          if (!added) listNote = " The entry is committed and pushed, but its line couldn't be added to the PR description.";
         } else {
           const body = `Changes to **${p.thing}** on ${date}, one entry each in \`${file}\`:\n\n${line}` + footer(run, "Opened");
           const pr = await A().post(`/repos/${repoName}/pulls`, { head: co.branch, base, title: `${p.thing}: changes on ${date}`, body });
@@ -923,13 +1082,46 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
           url = pr.html_url;
         }
         return ok(
-          `Recorded in ${repoName} ${file} (${cm.sha.slice(0, 8)}). ${pick.open ? `Added to the open PR #${number}` : `Opened PR #${number}`} for ${p.thing} today; the owner merges it.\n${url}`,
+          `Recorded in ${repoName} ${file} (${cm.sha.slice(0, 8)}). ${pick.open ? `Added to the open PR #${number}` : `Opened PR #${number}`} for ${p.thing} today; the owner merges it.${listNote}\n${url}`,
           { repo: repoName, path: file, branch: co.branch, sha: cm.sha, number, url, thing: p.thing, added: !!pick.open },
         );
       },
     },
   ];
   return tools;
+}
+
+/**
+ * `{ content_version }` from a PR or issue read just before an edit, so newer
+ * Gitea refuses the edit if the text changed in between. Empty when the server
+ * doesn't send one (1.21 and older): the edit then works as before.
+ */
+export function versionOf(item: any): { content_version?: number } {
+  const v = item?.content_version;
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? { content_version: v } : {};
+}
+
+/** Gitea's answer when content_version no longer matches. */
+export function isEditConflict(e: unknown): boolean {
+  return e instanceof GiteaHttpError && e.status === 409;
+}
+
+/**
+ * On a Gitea newer than this plugin was tested with, add a one-line note to
+ * the first tool result of each session (FR-4: warn only, nothing blocked).
+ */
+export async function addVersionNote(
+  result: ToolResult,
+  cfg: Pick<GiteaConfig, "baseUrl" | "giteaVersionCheck">,
+  run: RunInfo,
+  readVersion: () => Promise<string>,
+  notices: NoticeOnce,
+): Promise<ToolResult> {
+  if (cfg.giteaVersionCheck === "off") return result;
+  const version = await cachedVersion(cfg.baseUrl, readVersion);
+  if (giteaStatus(version) !== "newer") return result;
+  if (!notices.first(run.sessionKey || run.sessionId)) return result;
+  return { ...result, content: [...result.content, { type: "text", text: newerNote(version) }] };
 }
 
 /** True if something (a file, folder or link, even a dangling one) is at the path. */
@@ -952,6 +1144,7 @@ export const TOOL_NAMES = [
   "gitea_list_prs",
   "gitea_view_pr",
   "gitea_pr_diff",
+  "gitea_compare",
   "gitea_list_issues",
   "gitea_view_issue",
   "gitea_checkout",

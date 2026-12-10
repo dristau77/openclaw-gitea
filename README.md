@@ -57,7 +57,7 @@ openclaw plugins install openclaw-gitea@latest --accept-capabilities
 #    On older OpenClaw builds, use the clawhub: prefix:
 #    openclaw plugins install clawhub:openclaw-gitea --accept-capabilities
 #    Or install a GitHub release tag directly (each tag includes the built code):
-#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.3 --accept-capabilities
+#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.5.0 --accept-capabilities
 
 # 2. Set it up once, in a terminal on the gateway host
 openclaw gitea setup
@@ -90,11 +90,22 @@ but the agent won't get those notes. You can grant it later with
 ## Requirements
 
 - OpenClaw 2026.12.3 or later (Node 24).
+- Gitea. Tested with Gitea up to 28.4.0 (run against 1.21.11 and 28.4.0).
+  - Older versions work too, but lack a few extras: `gitea_compare` needs a
+    Gitea newer than 1.21, and so do the token-scope check in doctor and the
+    edit-conflict check on PR descriptions.
+  - On a newer Gitea the tools keep working. Setup and doctor say the version
+    is untested, and the agent gets a one-line note once per session
+    (`giteaVersionCheck: off` silences it).
 - `git` and `ssh` on the gateway host.
 - A Gitea account and an API token with these scopes:
   - `read:repository` and `write:repository`;
   - `read:issue` and `write:issue` for issues and PR comments;
   - `write:user` (or `write:organization`), only if the agent may create repos.
+  - Doctor lists the token's scopes (Gitea newer than 1.21) and warns when one
+    is missing or when the token has admin-level scopes this plugin never needs.
+  - Gitea 28 has bot accounts: a token from a bot account makes the agent's
+    PRs and comments show as the bot instead of you.
 - An SSH key that Gitea accepts for that account, for clone and push.
 - Optional: a chat channel where OpenClaw can show approvals. Setup offers to
   set this up for Telegram.
@@ -257,7 +268,7 @@ changed in the conversation, even when no reminder came.
 
 | Read | Write |
 |---|---|
-| `gitea_status`, `gitea_list_repos`, `gitea_list_dir`, `gitea_read_file`, `gitea_log`, `gitea_list_branches`, `gitea_list_prs`, `gitea_view_pr` (with reviews and line comments), `gitea_pr_diff`, `gitea_list_issues`, `gitea_view_issue`, `gitea_docs_route` | `gitea_checkout`, `gitea_write_file`, `gitea_copy_in`, `gitea_remove_file`, `gitea_move_file`, `gitea_commit`, `gitea_sync_branch`, `gitea_push`, `gitea_open_pr`, `gitea_update_pr`, `gitea_comment`, `gitea_open_issue`, `gitea_create_repo`, `gitea_record_change` |
+| `gitea_status`, `gitea_list_repos`, `gitea_list_dir`, `gitea_read_file`, `gitea_log`, `gitea_list_branches`, `gitea_list_prs`, `gitea_view_pr` (with reviews and line comments), `gitea_pr_diff`, `gitea_compare`, `gitea_list_issues`, `gitea_view_issue`, `gitea_docs_route` | `gitea_checkout`, `gitea_write_file`, `gitea_copy_in`, `gitea_remove_file`, `gitea_move_file`, `gitea_commit`, `gitea_sync_branch`, `gitea_push`, `gitea_open_pr`, `gitea_update_pr`, `gitea_comment`, `gitea_open_issue`, `gitea_create_repo`, `gitea_record_change` |
 
 A bundled skill teaches the agent when to use each one. A few details:
 
@@ -267,6 +278,13 @@ A bundled skill teaches the agent when to use each one. A few details:
   enforces `copyLimits` (files, bytes per file, total bytes) per call.
 - `gitea_update_pr` notes every title or body edit on the PR itself (what
   changed, previous title/body), so an edit can always be undone or audited.
+  On a Gitea newer than 1.21 it also sends the version of the description it
+  read. If someone edited the PR in between, Gitea refuses the edit, so their
+  change is never overwritten.
+- `gitea_compare` shows the commits and files a branch has that another (by
+  default the default branch) doesn't, e.g. before opening a PR.
+- `gitea_log` takes `since` and `until` dates; `gitea_list_branches` takes a
+  name filter; `gitea_view_pr` shows draft state, size and requested reviewers.
 - `gitea_sync_branch` merges the latest default branch into a PR branch. On a
   conflict it stops, changes nothing and lists the files.
 - `gitea_open_pr` returns the existing PR when the branch already has one, so a
@@ -288,6 +306,11 @@ Cron jobs and heartbeats have nobody to answer an approval card.
   record the system changes they made. They never push to a default branch,
   create repos or close PRs. Daily limits per agent
   (`dailyCaps`, default 5 PRs, 10 issues and 30 comments) stop a runaway job.
+  They count what gets created, whichever tool creates it: a PR that
+  `gitea_record_change` opens uses the same PR budget as `gitea_open_pr`. A
+  unit is taken before the request is sent and kept even if the request fails.
+  Adding an entry to an open PR, and the notes `gitea_update_pr` leaves, don't
+  count.
 - `automation: off`: they can read Gitea but not change it.
 
 ## Guards
@@ -363,6 +386,7 @@ can also edit it by hand.
 | `docsPath` | `{thing}/changelog.md` | Changelog path in the default docs repo |
 | `docsOrder` | `newest-first` | Where new entries go |
 | `changeSignals` | `{change: [], look: []}` | Your own change and look rules (regular expressions) |
+| `giteaVersionCheck` | `warn` | `warn`: one note per session when the server is newer than tested; `off`: none |
 
 ## Updating and removing
 
@@ -371,7 +395,7 @@ can also edit it by hand.
 openclaw plugins update --all
 
 # Update a GitHub install: install the newer tag over the old one
-openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.4.3 --force --accept-capabilities
+openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.5.0 --force --accept-capabilities
 
 # Remove
 openclaw plugins uninstall gitea

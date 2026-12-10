@@ -21,6 +21,7 @@ Run `gitea_status` if you're unsure which server or account is set up.
 | A folder or a file | `gitea_list_dir`, `gitea_read_file` |
 | History, branches | `gitea_log`, `gitea_list_branches` |
 | Pull requests, with reviews and line comments | `gitea_list_prs`, `gitea_view_pr`, `gitea_pr_diff` |
+| What a branch adds (commits, files), e.g. before a PR | `gitea_compare` |
 | Issues | `gitea_list_issues`, `gitea_view_issue` |
 
 `repo` can be just the name (the configured account is assumed) or `owner/name`.

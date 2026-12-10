@@ -14,7 +14,8 @@ import {
   workspaceDirs,
 } from "./access.js";
 import { logPath, todaysActions } from "./actionlog.js";
-import { GiteaApi } from "./api.js";
+import { GiteaApi, GiteaHttpError } from "./api.js";
+import { scopeReport, versionLine } from "./compat.js";
 import {
   AUTOMATION_MODES,
   type AutomationMode,
@@ -177,7 +178,8 @@ export async function runSetup(api: any): Promise<void> {
       cfg.baseUrl = (await ask("Gitea URL (e.g. https://git.example.com)", prev.baseUrl)).replace(/\/+$/, "");
       try {
         const v = await new GiteaApi(cfg, "").version();
-        console.log(`  OK: Gitea ${v}`);
+        const vl = versionLine(v);
+        console.log(`  ${vl.level === "OK" ? "OK" : "Note"}: ${vl.text}`);
         break;
       } catch (e) {
         console.log(`  Can't reach it: ${(e as Error).message}`);
@@ -217,11 +219,15 @@ export async function runSetup(api: any): Promise<void> {
       }
     }
     const gapi = new GiteaApi(cfg, token);
+    for (const l of await tokenScopeLines(gapi)) console.log(`  ${l.level === "OK" ? "OK" : "Note"}: ${l.text}`);
 
     // 3. Account
     let login = "";
     try {
-      login = (await gapi.get<{ login: string }>("/user")).login ?? "";
+      const me = await gapi.get<{ login: string; type?: string }>("/user");
+      login = me.login ?? "";
+      // Gitea 28 has bot accounts: say so, since commits and PRs then show as the bot.
+      if (me.type === "Bot") console.log(`  The token belongs to the bot account ${login}; PRs and comments will show as it.`);
     } catch {
       /* tokens limited to repo scope can't read /user */
     }
@@ -582,6 +588,22 @@ export async function proposeAgentDocs(cfg: GiteaConfig, gapi: GiteaApi, token: 
 
 // ---------------------------------------------------------------- doctor
 
+/**
+ * The token's own scopes, from GET /token (newer than Gitea 1.21). Older
+ * servers don't have it: say so instead of guessing. Never shows the token.
+ */
+export async function tokenScopeLines(gapi: GiteaApi): Promise<Array<{ level: "OK" | "WARN"; text: string }>> {
+  try {
+    const t = await gapi.get<{ scopes?: unknown }>("/token");
+    return scopeReport(t?.scopes).lines;
+  } catch (e) {
+    if (e instanceof GiteaHttpError && (e.status === 404 || e.status === 405)) {
+      return [{ level: "OK", text: "token scopes: not shown (this Gitea version can't report them)" }];
+    }
+    return [{ level: "WARN", text: `token scopes: couldn't read them (${(e as Error).message.slice(0, 120)})` }];
+  }
+}
+
 export async function runDoctor(api: any): Promise<number> {
   let failures = 0;
   const line = (status: "OK  " | "WARN" | "FAIL", what: string) => {
@@ -612,10 +634,12 @@ export async function runDoctor(api: any): Promise<number> {
   }
   const gapi = new GiteaApi(cfg, token);
   try {
-    line("OK  ", `server reachable: Gitea ${await gapi.version()}`);
+    const vl = versionLine(await gapi.version());
+    line(vl.level === "OK" ? "OK  " : "WARN", `server reachable: ${vl.text}`);
   } catch (e) {
     line("FAIL", `server: ${(e as Error).message}`);
   }
+  for (const l of await tokenScopeLines(gapi)) line(l.level === "OK" ? "OK  " : "WARN", l.text);
 
   let firstRepo = "";
   try {

@@ -211,7 +211,7 @@ describe("reminders", () => {
     t.clear("k", "db-01");
     const p = t.take("k");
     expect(p.map((x) => x.thing)).toEqual(["web-01"]);
-    expect(changesNote(p, false)).toMatch(/web-01: `systemctl restart nginx` \(systemctl restart nginx\).*Ask the owner once/s);
+    expect(changesNote(p, false)).toMatch(/\{"thing":"web-01","command":"systemctl restart nginx","why":"systemctl restart nginx"\}.*<\/gitea-plugin-data>\nAsk the owner once/s);
     expect(t.take("k")).toEqual([]);
   });
 
@@ -275,14 +275,22 @@ function setup(extra: Record<string, unknown> = {}, agentsMd = "") {
     if (method === "GET" && p === "/repos/team/ops-notes/raw/AGENTS.md") return agentsMd ? new Response(agentsMd, { status: 200 }) : json({ message: "not found" }, 404);
     if (method === "GET" && p.startsWith("/repos/team/ops-notes/pulls?state=all")) return json(prs);
     if (method === "POST" && p === "/repos/team/ops-notes/pulls") {
-      const pr = { number: 10 + prs.length, title: body.title, body: body.body, state: "open", head: { ref: body.head }, base: { ref: body.base }, html_url: `https://g.example/team/ops-notes/pulls/${10 + prs.length}` };
+      const pr = { number: 10 + prs.length, title: body.title, body: body.body, state: "open", head: { ref: body.head }, base: { ref: body.base }, html_url: `https://g.example/team/ops-notes/pulls/${10 + prs.length}`, content_version: 0 };
       prs.push(pr);
       return json(pr, 201);
     }
     const m = p.match(/^\/repos\/team\/ops-notes\/pulls\/(\d+)$/);
-    if (method === "PATCH" && m) {
+    if (method === "GET" && m) {
       const pr = prs.find((x) => x.number === Number(m[1]));
-      Object.assign(pr, body);
+      return pr ? json(pr) : json({ message: "not found" }, 404);
+    }
+    if (method === "PATCH" && m) {
+      // Like Gitea 1.22+: a stale content_version is refused with 409.
+      const pr = prs.find((x) => x.number === Number(m[1]));
+      if (body.content_version !== undefined && body.content_version !== pr.content_version) return json({ message: "content changed" }, 409);
+      const { content_version: _cv, ...rest } = body;
+      Object.assign(pr, rest);
+      if (rest.body !== undefined || rest.title !== undefined) pr.content_version++;
       return json(pr);
     }
     return json({ message: `unexpected ${method} ${p}` }, 500);
@@ -375,7 +383,7 @@ describe("hooks: write-up reminders", () => {
     await hooks.after_tool_call({ toolName: "exec", params: { command: "ssh web-01 'sudo systemctl restart nginx'" }, result: { details: { exitCode: 0 } } }, { sessionKey: "k", agentId: "main" });
     await hooks.after_tool_call({ toolName: "exec", params: { command: "ssh web-02 'apt-get install -y x'" }, result: { details: { exitCode: 100 } } }, { sessionKey: "k", agentId: "main" });
     const next = await hooks.before_prompt_build({}, { trigger: "user", sessionKey: "k" });
-    expect(next.prependContext).toMatch(/web-01: `sudo systemctl restart nginx`/);
+    expect(next.prependContext).toContain('"thing":"web-01","command":"sudo systemctl restart nginx"');
     expect(next.prependContext).not.toMatch(/web-02/); // failed: not a change
     const again = await hooks.before_prompt_build({}, { trigger: "user", sessionKey: "k" });
     expect(again.prependContext).not.toMatch(/look like they changed/);

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import * as path from "node:path";
 import { type GiteaConfig, expandHome } from "./config.js";
+import { DATA_RULE, noteWithData } from "./promptdata.js";
 import { guardHosts } from "./shellguard.js";
 
 /**
@@ -163,34 +164,41 @@ export class OfferTracker {
   }
 }
 
-function describe(w: PendingWork): string {
-  const files = w.files.length ? `: ${w.files.slice(0, 8).join(", ")}${w.files.length > 8 ? ` (+${w.files.length - 8} more)` : ""}` : "";
-  return w.checkout
-    ? `- ${w.repo}, in the plugin's checkout (committed or not, no PR yet)${files}`
-    : `- ${w.repo}, changed in place in ${w.dir}${files}`;
+/** One data row per piece of work: repo, where it is, and up to 8 file names. */
+function row(w: PendingWork): Record<string, unknown> {
+  return {
+    repo: w.repo,
+    where: w.checkout ? "plugin checkout (committed or not, no PR yet)" : "changed in place",
+    ...(w.checkout ? {} : { folder: w.dir }),
+    files: w.files.slice(0, 8),
+    ...(w.files.length > 8 ? { more_files: w.files.length - 8 } : {}),
+  };
 }
 
 const HOW =
   "To do it: gitea_checkout a branch, then gitea_copy_in the files from the local folder (for work in the plugin's checkout skip that), " +
   "gitea_commit (say what and why), gitea_push and gitea_open_pr, and give the owner the link.";
 
-/** The note added to the agent's next turn. */
+/**
+ * The note added to the agent's next turn. The instructions are fixed text;
+ * repo names, folders and file names are only in the escaped data block.
+ */
 export function offerNote(work: PendingWork[], automated: boolean): string {
-  const list = work.map(describe).join("\n");
+  const rows = work.map(row);
   if (automated) {
-    return (
-      "[gitea plugin] This run changed files that belong to repos on the Gitea server, and they aren't in a PR yet:\n" +
-      `${list}\n` +
+    return noteWithData(
+      `[gitea plugin] This run changed files that belong to repos on the Gitea server, and they aren't in a PR yet. ${DATA_RULE}`,
+      rows,
       "This is an automated run, so don't ask anyone: put this work in one PR per repo for this job, with a body that says what changed and why. " +
-      `Never push to a default branch. ${HOW}`
+        `Never push to a default branch. ${HOW}`,
     );
   }
-  return (
-    "[gitea plugin] Earlier in this conversation you changed files that belong to repos on the Gitea server, and they aren't in a PR yet:\n" +
-    `${list}\n` +
+  return noteWithData(
+    `[gitea plugin] Earlier in this conversation you changed files that belong to repos on the Gitea server, and they aren't in a PR yet. ${DATA_RULE}`,
+    rows,
     "Ask the owner once, in a short sentence at the end of your reply, whether to put this work in a PR. " +
-    "If they already said no, or the change was only temporary, don't ask. Don't ask again about these files. " +
-    HOW
+      "If they already said no, or the change was only temporary, don't ask. Don't ask again about these files. " +
+      HOW,
   );
 }
 

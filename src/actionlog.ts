@@ -21,7 +21,20 @@ export interface ActionEntry {
   result: string;
   /** PR or issue number, branch, commit... when the tool returned one. */
   ref?: string;
+  /**
+   * A creation budget entry: written right before a tool creates a PR, issue or
+   * comment, whichever tool it is. It counts against the daily limit whether
+   * the request then works or not (never refunded).
+   */
+  op?: CreateOp;
 }
+
+/** Things that count against the daily limits of automated runs. */
+export type CreateOp = "pr_created" | "issue_created" | "comment_created";
+
+/** The dailyCaps key for each operation. */
+export const OP_CAP = { pr_created: "prs", issue_created: "issues", comment_created: "comments" } as const;
+
 
 const MAX_BYTES = 5 * 1024 * 1024;
 
@@ -77,9 +90,48 @@ export function todaysActions(cfg: GiteaConfig, now = new Date()): ActionEntry[]
   return out;
 }
 
-/** Successful uses of `tool` today by this agent in automated runs. */
-export function automatedCountToday(cfg: GiteaConfig, run: RunInfo, tool: string, now = new Date()): number {
-  return todaysActions(cfg, now).filter(
-    (e) => e.ok && e.tool === tool && e.agent === run.agentId && e.trigger !== "user" && e.trigger !== "manual",
-  ).length;
+function automatedEntry(e: ActionEntry, run: RunInfo): boolean {
+  return e.agent === run.agentId && e.trigger !== "user" && e.trigger !== "manual";
+}
+
+/** Creations of `op` reserved today by this agent in automated runs. */
+export function opsToday(cfg: GiteaConfig, run: RunInfo, op: CreateOp, now = new Date()): number {
+  return todaysActions(cfg, now).filter((e) => automatedEntry(e, run) && e.op === op).length;
+}
+
+/**
+ * Reserve one creation before the request that makes it. Synchronous on
+ * purpose: the count and the append happen in one turn of the event loop, so
+ * two tool calls running at once can't both take the last unit of a limit.
+ * Returns null when reserved, or the reason it was refused.
+ *
+ * Only automated runs have limits; for others this records nothing and allows.
+ */
+export function reserveOp(
+  cfg: GiteaConfig,
+  run: RunInfo,
+  tool: string,
+  repo: string,
+  op: CreateOp,
+  automated: boolean,
+  now = new Date(),
+): string | null {
+  if (!automated) return null;
+  const capName = OP_CAP[op];
+  const limit = cfg.dailyCaps[capName];
+  const used = opsToday(cfg, run, op, now);
+  if (used >= limit) {
+    return `Daily limit reached: automated runs of agent ${run.agentId || "(unknown)"} may create ${limit} ${capName} a day, from any gitea tool, and ${used} were made today. Nothing was created. Report it instead; the owner can raise dailyCaps.${capName} in setup.`;
+  }
+  // Unlike logAction, a reservation that can't be written refuses the
+  // creation: an unrecorded one would not count against the limit.
+  try {
+    const file = logPath(cfg);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const line = JSON.stringify({ ts: now.toISOString(), agent: run.agentId, trigger: run.trigger, session: run.sessionId, tool, repo, ok: true, result: "reserved", op });
+    fs.appendFileSync(file, line + "\n", { mode: 0o600 });
+  } catch (e) {
+    return `Couldn't record the daily-limit entry in the action log (${String((e as Error).message ?? e).slice(0, 80)}); nothing was created.`;
+  }
+  return null;
 }

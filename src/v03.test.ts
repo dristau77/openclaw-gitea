@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { automatedCountToday, logAction, logPath, todaysActions } from "./actionlog.js";
+import { logAction, logPath, opsToday, todaysActions } from "./actionlog.js";
 import { GiteaApi } from "./api.js";
 import { type GiteaConfig, parseConfig } from "./config.js";
 import { checkoutStates } from "./git.js";
@@ -368,18 +368,23 @@ describe("automated runs", () => {
 
   it("enforces the daily caps per agent", async () => {
     const e = setup({ dailyCaps: { prs: 2, issues: 1, comments: 1 } });
-    const entry = { agent: "reporter", trigger: "cron", session: "s", tool: "gitea_open_pr", repo: "alice/notes", ok: true, result: "Opened" };
+    // 0.5.0: the budget counts reservations (op entries), from any tool; a
+    // plain tool log line no longer counts.
+    const entry = { agent: "reporter", trigger: "cron", session: "s", tool: "gitea_open_pr", repo: "alice/notes", ok: true, result: "reserved", op: "pr_created" as const };
     logAction(e.cfg, entry);
-    logAction(e.cfg, { ...entry, ok: false });
+    logAction(e.cfg, { ...entry, op: undefined, result: "Opened" });
     logAction(e.cfg, { ...entry, agent: "other" });
     logAction(e.cfg, { ...entry, trigger: "user" });
-    expect(automatedCountToday(e.cfg, CRON, "gitea_open_pr")).toBe(1);
+    logAction(e.cfg, { ...entry, op: "issue_created" });
+    expect(opsToday(e.cfg, CRON, "pr_created")).toBe(1);
     expect((await decide("gitea_open_pr", { repo: "notes" }, e.cfg, e.api, CRON)).kind).toBe("allow");
-    logAction(e.cfg, entry);
+    logAction(e.cfg, { ...entry, tool: "gitea_record_change" });
     expect(await decide("gitea_open_pr", { repo: "notes" }, e.cfg, e.api, CRON)).toMatchObject({ kind: "block", reason: /Daily limit/ });
     expect((await decide("gitea_open_pr", { repo: "notes" }, e.cfg, e.api, USER)).kind).toBe("allow");
+    // issues: 1 used (the issue_created entry above) of 1
+    expect(await decide("gitea_open_issue", { repo: "notes" }, e.cfg, e.api, CRON)).toMatchObject({ kind: "block" });
     const yesterday = new Date(Date.now() + 24 * 3600_000);
-    expect(automatedCountToday(e.cfg, CRON, "gitea_open_pr", yesterday)).toBe(0);
+    expect(opsToday(e.cfg, CRON, "pr_created", yesterday)).toBe(0);
   });
 
   it("notes every PR edit and close on the PR itself", async () => {
@@ -713,7 +718,7 @@ describe("hooks", () => {
       { sessionKey: "k3", agentId: "a" },
     );
     const next = await hooks.before_prompt_build({}, { trigger: "user", sessionKey: "k3" });
-    expect(next.prependContext).toMatch(/alice\/notes, in the plugin's checkout.*a\.md/s);
+    expect(next.prependContext).toContain('{"repo":"alice/notes","where":"plugin checkout (committed or not, no PR yet)","files":["a.md"]}');
     expect(await hooks.before_prompt_build({}, { trigger: "user", sessionKey: "k3" })).toBeUndefined();
   });
 

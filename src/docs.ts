@@ -1,6 +1,7 @@
 import { enc, type GiteaApi } from "./api.js";
 import { type DocsOrder, type GiteaConfig, fullName } from "./config.js";
 import { type Finding, thingSlug } from "./changes.js";
+import { DATA_RULE, noteWithData } from "./promptdata.js";
 
 /**
  * Docs routing: where the write-up of a system change goes.
@@ -395,26 +396,28 @@ export function docsRule(cfg: GiteaConfig): string {
   );
 }
 
-function describeChange(p: PendingChange): string {
-  return p.items
-    .map((f) => (f.verdict === "unsure" ? `- maybe ${p.thing}: \`${f.command}\` (${f.why}); only if it changed something` : `- ${p.thing}: \`${f.command}\` (${f.why})`))
-    .join("\n");
+/** One data row per call: the thing, the command, why it looks like a change, and whether that is only a maybe. */
+function changeRows(p: PendingChange): Array<Record<string, unknown>> {
+  return p.items.map((f) => ({ thing: p.thing, command: f.command, why: f.why, ...(f.verdict === "unsure" ? { maybe: true } : {}) }));
 }
 
-/** The reminder added to the agent's next turn. */
+/**
+ * The reminder added to the agent's next turn. The instructions are fixed
+ * text; things, commands and reasons are only in the escaped data block.
+ */
 export function changesNote(pending: PendingChange[], automated: boolean): string {
-  const list = pending.map(describeChange).join("\n");
+  const rows = pending.flatMap(changeRows);
   if (automated) {
-    return (
-      "[gitea plugin] This run made changes that look like they changed systems and aren't written up yet:\n" +
-      `${list}\n` +
-      "This is an automated run, so don't ask anyone: record each real change with gitea_record_change (what, why, who approved it or which job, how to undo). Skip the \"maybe\" ones unless they did change something."
+    return noteWithData(
+      `[gitea plugin] This run made calls that look like they changed systems and aren't written up yet. ${DATA_RULE}`,
+      rows,
+      "This is an automated run, so don't ask anyone: record each real change with gitea_record_change (what, why, who approved it or which job, how to undo). Skip the rows marked \"maybe\" unless they did change something.",
     );
   }
-  return (
-    "[gitea plugin] Earlier in this conversation these calls look like they changed systems, and they aren't written up yet:\n" +
-    `${list}\n` +
+  return noteWithData(
+    `[gitea plugin] Earlier in this conversation these calls look like they changed systems, and they aren't written up yet. ${DATA_RULE}`,
+    rows,
     "Ask the owner once, in a short sentence at the end of your reply, whether to record them with gitea_record_change (one entry per change, one PR per thing per day). " +
-    "If they already said no, or it was only a test or a look, don't ask. Don't ask again about these."
+      "Rows marked \"maybe\" count only if they changed something. If they already said no, or it was only a test or a look, don't ask. Don't ask again about these.",
   );
 }

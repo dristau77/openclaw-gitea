@@ -1,4 +1,4 @@
-import { automatedCountToday } from "./actionlog.js";
+import { type CreateOp, OP_CAP, opsToday } from "./actionlog.js";
 import type { GiteaApi } from "./api.js";
 import { type GiteaConfig, checkoutDir, fullName, ruleFor } from "./config.js";
 import { currentBranch, hasCheckout, unpushedSubjects } from "./git.js";
@@ -37,11 +37,16 @@ export const WRITE_TOOLS: ReadonlySet<string> = new Set([
   "gitea_record_change",
 ]);
 
-/** Tools with a daily cap in automated runs, and the cap's name. */
-const CAPPED: Record<string, keyof GiteaConfig["dailyCaps"]> = {
-  gitea_open_pr: "prs",
-  gitea_open_issue: "issues",
-  gitea_comment: "comments",
+/**
+ * Tools that always create something, for an early refusal before the call.
+ * This is only a fast path: the budget is enforced where the creation
+ * happens (reserveOp in tools.ts), for every tool that can create, including
+ * gitea_record_change, which opens a PR only when the day's PR isn't open yet.
+ */
+const ALWAYS_CREATES: Record<string, CreateOp> = {
+  gitea_open_pr: "pr_created",
+  gitea_open_issue: "issue_created",
+  gitea_comment: "comment_created",
 };
 
 const NOBODY = "This is an automated run (nobody is there to approve it)";
@@ -63,14 +68,15 @@ export async function decide(
     if (cfg.automation === "off") {
       return { kind: "block", reason: `${NOBODY}, and the gitea plugin's setup doesn't let automated runs change Gitea. Report the change instead.` };
     }
-    const capName = CAPPED[toolName];
-    if (capName) {
+    const op = ALWAYS_CREATES[toolName];
+    if (op) {
+      const capName = OP_CAP[op];
       const limit = cfg.dailyCaps[capName];
-      const used = automatedCountToday(cfg, run, toolName);
+      const used = opsToday(cfg, run, op);
       if (used >= limit) {
         return {
           kind: "block",
-          reason: `Daily limit reached: automated runs of agent ${run.agentId || "(unknown)"} may make ${limit} ${capName} a day with ${toolName}, and ${used} were made today. Report it instead; the owner can raise dailyCaps.${capName} in setup.`,
+          reason: `Daily limit reached: automated runs of agent ${run.agentId || "(unknown)"} may create ${limit} ${capName} a day, from any gitea tool, and ${used} were made today. Report it instead; the owner can raise dailyCaps.${capName} in setup.`,
         };
       }
     }

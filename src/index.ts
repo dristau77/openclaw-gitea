@@ -10,7 +10,8 @@ import { WRITE_TOOLS, decide } from "./policy.js";
 import { RunContexts, isAutomated } from "./runctx.js";
 import { registerGiteaCli } from "./setup.js";
 import { approvalText, blockReason, inspectCall } from "./shellguard.js";
-import { TOOL_NAMES, ToolEnv, buildTools, invoke, shortish } from "./tools.js";
+import { NoticeOnce } from "./compat.js";
+import { TOOL_NAMES, ToolEnv, addVersionNote, buildTools, invoke, shortish } from "./tools.js";
 
 const GUIDANCE =
   "For anything on the configured Gitea server use the gitea_* tools, not gh, the github skill, tea or hand-made curl calls. " +
@@ -87,6 +88,7 @@ export default definePluginEntry({
     const routes = new RouteBook(env.config, env.api);
 
     const tools = buildTools({ ...env, routes });
+    const versionNotices = new NoticeOnce();
     tools.forEach((t, i) => {
       // A factory, so each run's copy of the tool knows its agent and session.
       api.registerTool(
@@ -95,7 +97,16 @@ export default definePluginEntry({
           label: t.label,
           description: t.description,
           parameters: t.parameters,
-          execute: (id: string, params: any) => invoke(t, env, id, params ?? {}, runs.resolve(id, toolCtx)),
+          execute: async (id: string, params: any) => {
+            const run = runs.resolve(id, toolCtx);
+            const result = await invoke(t, env, id, params ?? {}, run);
+            try {
+              const cfg = env.config();
+              return await addVersionNote(result, cfg, run, () => env.api().version(), versionNotices);
+            } catch {
+              return result; // the note is a courtesy; never fail a tool over it
+            }
+          },
         }),
         { name: t.name, workspaceAccess: false, ...(i === 0 ? { promptGuidance: GUIDANCE } : {}) },
       );

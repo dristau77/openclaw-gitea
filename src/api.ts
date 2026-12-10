@@ -91,12 +91,43 @@ export async function readCapped(
   return { buf: Buffer.concat(chunks), truncated, tooLarge: false };
 }
 
+/**
+ * A repo path, branch or ref as URL path segments. "." segments are dropped
+ * and ".." is refused: encodeURIComponent leaves dots alone, and the URL parser would
+ * collapse them, so "../../../../user" would turn a file read into a GET of
+ * any API endpoint the token can reach.
+ */
 export function enc(p: string): string {
-  return p
+  // Only "/" separates: a backslash is encoded (%5C), so it can't form a segment.
+  const parts = String(p ?? "")
     .split("/")
-    .filter((s) => s.length > 0)
-    .map((s) => encodeURIComponent(s))
-    .join("/");
+    .filter((s) => s.length > 0 && s !== "."); // "./README.md" is just README.md
+  if (parts.includes("..")) throw new Error(`Refused: "${String(p).slice(0, 80)}" contains a ".." path segment.`);
+  return parts.map((s) => encodeURIComponent(s)).join("/");
+}
+
+/**
+ * Last check on every request path: after the URL parser has resolved it, it
+ * must still be the path that was built. Catches dot segments from any source,
+ * including ones not built with enc().
+ */
+export function samePath(baseUrl: string, apiPath: string): boolean {
+  const raw = `${baseUrl}/api/v1${apiPath}`.split("?")[0].split("#")[0];
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  const want = raw.replace(/^[a-z]+:\/\/[^/]+/i, "");
+  return parsed.pathname === want;
+}
+
+/** A PR or issue number from tool parameters, as a positive integer, or an error. */
+export function issueNumber(v: unknown): number {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;
+  if (!Number.isSafeInteger(n) || n < 1) throw new Error(`"${String(v).slice(0, 40)}" is not a PR or issue number.`);
+  return n;
 }
 
 export class GiteaApi {
@@ -110,6 +141,7 @@ export class GiteaApi {
   private async send(method: string, apiPath: string, body?: unknown, accept = "application/json"): Promise<Response> {
     if (!ALLOWED.has(method)) throw new Error(`Refused: ${method} requests are not allowed by this plugin.`);
     if (/\/merge(\/|\?|$)/.test(apiPath)) throw new Error("Refused: this plugin never merges pull requests.");
+    if (!samePath(this.cfg.baseUrl, apiPath)) throw new Error('Refused: the request path contains a "." or ".." segment.');
     const url = `${this.cfg.baseUrl}/api/v1${apiPath}`;
     let res: Response;
     try {

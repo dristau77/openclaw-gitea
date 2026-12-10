@@ -23,6 +23,10 @@ export const AUTOMATION_MODES: readonly AutomationMode[] = ["pr", "off"];
 export type DocsOrder = "newest-first" | "oldest-first";
 export const DOCS_ORDERS: readonly DocsOrder[] = ["newest-first", "oldest-first"];
 
+/** "warn": note once per session when the server is newer than the plugin was tested with. "off": say nothing. */
+export type VersionCheckMode = "warn" | "off";
+export const VERSION_CHECK_MODES: readonly VersionCheckMode[] = ["warn", "off"];
+
 /** A docs route kept in plugin config, for owners who don't want routing in their repos. */
 export interface DocsRoute {
   /** "owner/repo" that holds the write-ups. */
@@ -118,6 +122,8 @@ export interface GiteaConfig {
   docsOrder: DocsOrder;
   /** Owner-specific rules on top of the built-in ones. */
   changeSignals: ChangeSignals;
+  /** "warn" (default): one note per session when the Gitea server is newer than tested. "off": none. */
+  giteaVersionCheck: VersionCheckMode;
 }
 
 export const DEFAULT_REMOTE_TEMPLATE = "ssh://{sshUser}@{sshHost}:{sshPort}/{owner}/{repo}.git";
@@ -161,6 +167,7 @@ export function defaults(): GiteaConfig {
     docsPath: "{thing}/changelog.md",
     docsOrder: "newest-first",
     changeSignals: { change: [], look: [] },
+    giteaVersionCheck: "warn",
   };
 }
 
@@ -223,6 +230,9 @@ export function parseConfig(raw: unknown): GiteaConfig {
     docsPath: typeof r.docsPath === "string" && r.docsPath.trim() ? r.docsPath.trim() : d.docsPath,
     docsOrder: DOCS_ORDERS.includes(r.docsOrder as DocsOrder) ? (r.docsOrder as DocsOrder) : d.docsOrder,
     changeSignals: { change: strings(r.changeSignals?.change), look: strings(r.changeSignals?.look) },
+    giteaVersionCheck: VERSION_CHECK_MODES.includes(r.giteaVersionCheck as VersionCheckMode)
+      ? (r.giteaVersionCheck as VersionCheckMode)
+      : d.giteaVersionCheck,
   };
   cfg.baseUrl = (cfg.baseUrl || "").replace(/\/+$/, "");
   if (cfg.branchPrefix && !cfg.branchPrefix.endsWith("/")) cfg.branchPrefix += "/";

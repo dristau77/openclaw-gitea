@@ -2,7 +2,7 @@
   "id": "gitea",
   "name": "Gitea for OpenClaw",
   "description": "Guarded Gitea tools: read repos, branch, commit, push, open PRs and issues, and write up changes to servers and services in the right repo. Never merges or deletes anything on the server. Set up once with `openclaw gitea setup`.",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "categories": ["developer-tools"],
   "activation": {
     "onStartup": true
@@ -19,6 +19,7 @@
       "gitea_list_prs",
       "gitea_view_pr",
       "gitea_pr_diff",
+      "gitea_compare",
       "gitea_list_issues",
       "gitea_view_issue",
       "gitea_checkout",
@@ -111,6 +112,26 @@
         "minimum": 30000,
         "maximum": 3600000,
         "description": "How long an approval request waits for the owner"
+      },
+      "copyShared": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Folders any agent may copy files from with gitea_copy_in, on top of its own workspace (a hand-off folder). Default: none"
+      },
+      "copyLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "files": { "type": "integer", "minimum": 1 },
+          "fileBytes": { "type": "integer", "minimum": 1 },
+          "totalBytes": { "type": "integer", "minimum": 1 }
+        },
+        "description": "Per-call limits for gitea_copy_in"
+      },
+      "giteaVersionCheck": {
+        "type": "string",
+        "enum": ["warn", "off"],
+        "description": "warn: one note per session when the Gitea server is newer than this plugin was tested with; off: no note"
       },
       "docsOffer": {
         "type": "string",
