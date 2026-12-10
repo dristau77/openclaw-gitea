@@ -53,6 +53,23 @@ features where the server has them, and falls back on older servers. See
   tool). Every earlier version has this hole, so update if you run 0.4.x or
   older.
 
+**0.5.1** fixes the two warnings from ClawHub's audit of 0.5.0:
+- **Secret checks can't be bypassed by binary files or repo settings.**
+  Commits are checked on the raw bytes git stores, so a binary file, a
+  `.gitattributes` setting such as `-diff`, or a custom diff driver can no
+  longer hide the token (UTF-8 or UTF-16) or a credential.
+  - Compressed files (zip and the Office formats built on it, gzip, bzip2, xz,
+    7z, zstd, rar) are refused, since their content can't be checked.
+  - Content too big to check (over 10 MB per file or 40 MB per commit) is
+    refused, not passed.
+  - A push also checks every file the server doesn't have yet, so a commit
+    made outside the plugin can't carry the token, a secrets file or a
+    compressed file.
+- **Daily limits survive log rotation.** Automated runs' daily counts are kept
+  in their own file per day (`<workdir>/quota/`), apart from the action log,
+  so rotating `actions.jsonl` no longer resets them. If that record can't be
+  read or written, nothing is created.
+
 ## What you get
 
 - **27 `gitea_*` tools** for reading and changing repos, PRs and issues, and for
@@ -94,7 +111,7 @@ openclaw plugins install openclaw-gitea@latest --accept-capabilities
 #    On older OpenClaw builds, use the clawhub: prefix:
 #    openclaw plugins install clawhub:openclaw-gitea --accept-capabilities
 #    Or install a GitHub release tag directly (each tag includes the built code):
-#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.5.0 --accept-capabilities
+#    openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.5.1 --accept-capabilities
 
 # 2. Set it up once, in a terminal on the gateway host
 openclaw gitea setup
@@ -380,6 +397,13 @@ Cron jobs and heartbeats have nobody to answer an approval card.
   commands run with hooks turned off.
 - **Secrets.** A commit is refused when a file looks like a secret: `.env`,
   private keys, common token formats, or your Gitea token itself.
+  - The check reads the raw bytes git stores, whatever the repo's
+    `.gitattributes` or diff settings say. Compressed files, and content over
+    10 MB per file or 40 MB per commit, are refused because they can't be
+    checked.
+  - A push checks again: every file the server doesn't have yet, including
+    ones from commits made outside the plugin, for the token, secrets file
+    names and compressed content.
 - **The token** is read from its file at call time, sent only in the
   `Authorization` header, and never shown to the model or logged.
 - **The shell guard** (`block` by default) checks the agent's `exec`, `process`,
@@ -432,7 +456,7 @@ can also edit it by hand.
 openclaw plugins update --all
 
 # Update a GitHub install: install the newer tag over the old one
-openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.5.0 --force --accept-capabilities
+openclaw plugins install git:github.com/dristau77/openclaw-gitea@v0.5.1 --force --accept-capabilities
 
 # Remove
 openclaw plugins uninstall gitea

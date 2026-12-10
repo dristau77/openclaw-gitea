@@ -574,7 +574,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         if (branch === base && ruleFor(C(), full) !== "direct-push") {
           throw new Error(`Refused: ${full} is pr-only; ${base} only changes through a merged PR.`);
         }
-        const r = await push(C(), dir);
+        const r = await push(C(), dir, [safeToken()]);
         const repo = await A().repo(full);
         return ok(`Pushed ${r.branch} to ${full}.\n${repo.html_url}/src/branch/${enc(r.branch)}`, { branch: r.branch });
       },
@@ -1047,7 +1047,7 @@ export function buildTools(env: ToolEnv): GiteaTool[] {
         writeInside(co.dir, file, insertEntry(existing, p.thing, entry, c.docsOrder));
         const summary = p.summary.replace(/\s+/g, " ").trim();
         const cm = await commit(c, co.dir, `${p.thing}: ${summary}`, [file], [env.token()], trailers(run));
-        await push(c, co.dir);
+        await push(c, co.dir, [safeToken()]);
         const line = `- ${hhmm} ${summary}`;
         let number: number;
         let url: string;

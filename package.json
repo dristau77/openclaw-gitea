@@ -1,6 +1,6 @@
 {
   "name": "openclaw-gitea",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Gitea for OpenClaw: guarded tools to read repos, branch, commit, push and open PRs and issues, plus write-ups of the changes your agent makes to servers and services. Never merges or deletes.",
   "keywords": [
     "openclaw",

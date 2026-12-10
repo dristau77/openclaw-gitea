@@ -73,6 +73,9 @@ export async function decide(
       const capName = OP_CAP[op];
       const limit = cfg.dailyCaps[capName];
       const used = opsToday(cfg, run, op);
+      if (!Number.isFinite(used)) {
+        return { kind: "block", reason: "Couldn't read today's daily-limit record, so nothing can be created in this automated run. Report it to the owner." };
+      }
       if (used >= limit) {
         return {
           kind: "block",

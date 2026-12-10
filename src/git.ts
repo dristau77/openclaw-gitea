@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type GiteaConfig, type RepoRule, checkoutDir, expandHome, remoteUrl } from "./config.js";
-import { agentBranch, scanDiff, secretFileName } from "./guards.js";
+import { agentBranch } from "./guards.js";
+import { scanStaged, scanUnpushed } from "./secretscan.js";
 
 export interface GitResult {
   stdout: string;
@@ -184,13 +185,15 @@ export async function commit(
   const files = (await git(cfg, ["diff", "--cached", "--name-only", "--no-renames"], dir)).stdout.split("\n").filter(Boolean);
   if (!files.length) throw new Error("Nothing to commit: no changes are staged.");
 
-  const problems: string[] = [];
-  for (const f of files) {
-    const why = secretFileName(f);
-    if (why) problems.push(`${f}: ${why}`);
+  // Names, added lines and the raw staged content (see secretscan.ts). Content
+  // that can't be checked is refused, and nothing stays staged either way.
+  let problems: string[];
+  try {
+    problems = (await scanStaged(dir, files, knownSecrets)).map((f) => `${f.file}: ${f.reason}`);
+  } catch (e) {
+    await git(cfg, ["reset", "--quiet"], dir).catch(() => undefined);
+    throw new Error(`${(e as Error).message}\nNothing was committed and the files were unstaged.`);
   }
-  const diff = (await git(cfg, ["diff", "--cached", "--no-color", "-U0"], dir)).stdout;
-  for (const f of scanDiff(diff, knownSecrets)) problems.push(`${f.file}: ${f.reason}`);
   if (problems.length) {
     await git(cfg, ["reset", "--quiet"], dir).catch(() => undefined);
     throw new Error(
@@ -204,10 +207,21 @@ export async function commit(
   return { sha, files };
 }
 
-/** Push the current branch. Never forces. */
-export async function push(cfg: GiteaConfig, dir: string): Promise<{ branch: string; output: string }> {
+/**
+ * Push the current branch. Never forces. Every blob the server doesn't have yet
+ * is checked first, so a commit made outside the plugin can't carry the token,
+ * a secrets file or content that can't be checked.
+ */
+export async function push(cfg: GiteaConfig, dir: string, knownSecrets: string[] = []): Promise<{ branch: string; output: string }> {
   const branch = await currentBranch(cfg, dir);
   if (!branch || branch === "HEAD") throw new Error("The checkout isn't on a branch; run gitea_checkout first.");
+  const found = await scanUnpushed(dir, knownSecrets);
+  if (found.length) {
+    throw new Error(
+      `Refused to push: possible secrets in commits that aren't on the server yet.\n- ${found.map((f) => `${f.file}: ${f.reason}`).join("\n- ")}\n` +
+        "Nothing was pushed. Remove the secret from those commits, or ask the owner.",
+    );
+  }
   const r = await git(cfg, ["push", "--porcelain", "-u", "origin", `HEAD:refs/heads/${branch}`], dir);
   return { branch, output: (r.stdout + r.stderr).trim() };
 }

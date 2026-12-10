@@ -384,8 +384,9 @@ describe("one creation budget (FR-10)", () => {
 
   it("refuses when the reservation can't be written", () => {
     const e = setup({ dailyCaps: { prs: 5, issues: 5, comments: 5 } });
-    fs.mkdirSync(path.join(e.cfg.workdir, "actions.jsonl"), { recursive: true }); // a folder where the log file goes
-    expect(reserveOp(e.cfg, CRON, "gitea_open_issue", "alice/notes", "issue_created", true)).toMatch(/Couldn't record/);
+    fs.mkdirSync(e.cfg.workdir, { recursive: true });
+    fs.writeFileSync(path.join(e.cfg.workdir, "quota"), "not a folder"); // where the daily-limit records go
+    expect(reserveOp(e.cfg, CRON, "gitea_open_issue", "alice/notes", "issue_created", true)).toMatch(/Couldn't (read|record)/);
     expect(reserveOp(e.cfg, USER, "gitea_open_issue", "alice/notes", "issue_created", false)).toBeNull();
   });
 
